@@ -57,6 +57,12 @@ def _num(value, cast=float):
         return 0
 
 
+def _bitrate(stream, tags):
+    """Débit en bit/s, 0 si inconnu. Selon le codec, un MKV ne l'indique que dans les statistiques de mkvmerge."""
+    stats = next((v for k, v in tags.items() if k == "bps" or k.startswith("bps-")), 0)
+    return _num(stream.get("bit_rate"), int) or _num(stats, int)
+
+
 def probe(path, size, ffprobe, mkvmerge=None):
     p = Path(path)
     media = {
@@ -102,6 +108,7 @@ def probe(path, size, ffprobe, mkvmerge=None):
             "title": tags.get("title", ""),
             "flags": flags,
             "channels": _num(s.get("channels"), int),
+            "bitrate": _bitrate(s, tags) if kind == "audio" else 0,
             "width": _num(s.get("width"), int),
             "height": _num(s.get("height"), int),
         })

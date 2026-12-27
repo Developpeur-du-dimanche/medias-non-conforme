@@ -687,7 +687,7 @@ class MainWindow(QMainWindow):
         self.tracks.setRowCount(len(media["tracks"]))
         for r, t in enumerate(media["tracks"]):
             extra = (f"{t['width']}×{t['height']}" if t["type"] == "video"
-                     else f"{t['channels']} canaux" if t["type"] == "audio" else "")
+                     else rules.audio_text(t) if t["type"] == "audio" else "")
             values = (rules.KIND_LABEL[t["type"]], t["n"], rules.norm_lang(t["lang"]) or "—",
                       t["title"], t["codec"], rules.flags_text(t), extra)
             for c, v in enumerate(values):
