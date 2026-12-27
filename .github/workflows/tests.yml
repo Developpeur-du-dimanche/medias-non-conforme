@@ -1,0 +1,39 @@
+name: Tests
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_call:   # réutilisé par release.yml
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.10", "3.13"]
+    name: Python ${{ matrix.python }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+      - name: Installer FFmpeg et MKVToolNix
+        run: choco install ffmpeg mkvtoolnix --yes --no-progress
+      - name: Installer les dépendances
+        run: python -m pip install -r requirements.txt
+      - name: Vérifier les outils
+        # Sans eux, une partie des tests serait ignorée sans échec.
+        run: |
+          python -c "import sys; from medianc.probe import find_tool; m = [t for t in ('ffmpeg', 'ffprobe', 'mkvmerge', 'mkvpropedit') if not find_tool(t)]; sys.exit('Introuvable : ' + ', '.join(m) if m else 0)"
+      - name: Lancer les tests
+        # test_real_output est ignoré ici : ces machines n'ont pas de carte son.
+        run: python -m unittest discover tests -v
+        env:
+          PYTHONUTF8: "1"
