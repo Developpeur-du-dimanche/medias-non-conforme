@@ -164,12 +164,13 @@ def _custom_formats(m, p):
     if not c:
         return []
     ignored = {fold(x) for x in split_list(p["ignore"])}
-    release = m["arr"]["file"]["release"]
+    f = m["arr"]["file"]
+    release = ("release probable : " if f.get("guess") else "release : ") + f["release"]
     out = []
     for key, text in (("missing", "Manquant dans le nom"), ("extra", "En trop dans le nom")):
         names = [n for n in c[key] if fold(n) not in ignored]
         if p[key] and names:
-            out.append(f"{text} : {', '.join(names)} (release : {release})")
+            out.append(f"{text} : {', '.join(names)} ({release})")
     return out
 
 

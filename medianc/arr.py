@@ -73,6 +73,10 @@ def _names(resource):
     return [f["name"] for f in resource.get("customFormats") or []]
 
 
+def _quality(resource):
+    return ((resource.get("quality") or {}).get("quality") or {}).get("name")
+
+
 def _formats(raw):
     out = []
     for f in raw:
@@ -113,9 +117,10 @@ def sync(client, previous=None, progress=lambda text: None, stopped=lambda: Fals
 
     def add(f, item, kind):
         info = f.get("mediaInfo") or {}
-        quality = ((f.get("quality") or {}).get("quality") or {}).get("name")
+        quality = _quality(f)
         files.append({
             "id": f["id"], "owner": f.get(owner), "path": f.get("path", ""), "title": item.get("title", ""), "naming": kind,
+            "quality": quality,
             "profile": str(item.get("qualityProfileId", "")),
             "tags": sorted(labels[t] for t in item.get("tags") or [] if t in labels),
             "scene": f.get("sceneName") or "",
@@ -153,22 +158,28 @@ def sync(client, previous=None, progress=lambda text: None, stopped=lambda: Fals
                 return
 
     imports = {}  # id du fichier -> import le plus récent
+    latest = {}   # film -> import le plus récent
     for h in history(3, "downloadFolderImported"):
         data = {k.lower(): v for k, v in (h.get("data") or {}).items()}
         imports.setdefault(str(data.get("fileid", "")), h)
+        latest.setdefault(h.get(owner), h)
     grabs = {}    # (téléchargement, film ou série) -> prises, de la plus récente à la plus ancienne
     for h in history(1, "grabbed"):
         if h.get("downloadId"):
             grabs.setdefault((h["downloadId"].lower(), h.get(owner)), []).append(h)
 
+    def grab_of(done, owner_id):
+        """Prise à l'origine de cet import."""
+        if not done or not done.get("downloadId"):
+            return None
+        found = grabs.get((done["downloadId"].lower(), owner_id), [])
+        return next((g for g in found if g["date"] <= done["date"]), found[0] if found else None)
+
     cache = dict(previous["parsed"]) if previous and previous.get("digest") == digest else {}
     used = {}
     for i, f in enumerate(files, 1):
-        done = imports.get(str(f.pop("id")))
-        scene, owner_id = f.pop("scene"), f.pop("owner")
-        found = grabs.get(((done or {}).get("downloadId", "") or "").lower() and
-                          (done["downloadId"].lower(), owner_id), [])
-        grab = next((g for g in found if g["date"] <= done["date"]), found[0] if found else None)
+        scene, owner_id, quality = f.pop("scene"), f.pop("owner"), f.pop("quality")
+        grab = grab_of(imports.get(str(f.pop("id"))), owner_id)
         if grab:
             f.update(release=grab["sourceTitle"], source="historique", formats=_names(grab))
         elif scene:
@@ -178,7 +189,15 @@ def sync(client, previous=None, progress=lambda text: None, stopped=lambda: Fals
             used[scene] = cache[scene]
             f.update(release=scene, source="nom d'origine", formats=cache[scene])
         else:
-            f.update(release="", source="", formats=[])
+            # Radarr donne un nouvel identifiant au fichier s'il l'a cru disparu (renommage, conversion, déplacement).
+            # Une série a un import par épisode : le dernier n'y prouverait rien.
+            done = latest.get(owner_id) if movies else None
+            grab = grab_of(done, owner_id) if done and quality and _quality(done) == quality else None
+            if grab:
+                f.update(release=grab["sourceTitle"], source="probable : fichier réenregistré depuis l'import",
+                         formats=_names(grab), guess=True)
+            else:
+                f.update(release="", source="", formats=[])
     formats = {"movie": naming.get("standardMovieFormat")} if movies else {
         k: naming.get(k + "EpisodeFormat") for k in ("standard", "daily", "anime")}
     return {"app": app, "version": version, "digest": digest, "formats": _formats(raw_formats),

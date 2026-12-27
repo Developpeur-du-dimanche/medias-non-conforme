@@ -36,8 +36,12 @@ def profile(i, name, **scores):
         {"format": n, "name": f["name"], "score": scores.get(f["name"].replace("/", ""), 0)} for n, f in enumerate(FORMATS)]}
 
 
-def movie(i, title, file, scene="", tags=(), quality=1, **extra):
-    return {"id": i, "title": title, "tags": list(tags), "qualityProfileId": quality, "movieFile": {
+def quality(name):
+    return {"quality": {"quality": {"name": name}}}
+
+
+def movie(i, title, file, scene="", tags=(), prof=1, **extra):
+    return {"id": i, "title": title, "tags": list(tags), "qualityProfileId": prof, "movieFile": {
         "id": 100 + i, "path": f"/movies/{title}/{file}", "sceneName": scene, **extra}}
 
 
@@ -53,7 +57,9 @@ RADARR = {
     "config/naming": {"renameMovies": True, "standardMovieFormat": "{Movie CleanTitle} ({Release Year}) {[Custom Formats]}"},
     "qualityprofile": [profile(1, "Tout", VFF=100, VFQ=-50, HDR10=10, WEBDL=5), profile(2, "Léger", VFF=100)],
     "movie": [
-        movie(6, "Leger", "Leger (2020) [VFF WEB+DL].mkv", quality=2),
+        movie(8, "Refait", "Refait (2020) [VFF].mkv", **quality("Bluray-1080p")),
+        movie(9, "Autre", "Autre (2020) [VFF].mkv", **quality("WEBDL-1080p")),
+        movie(6, "Leger", "Leger (2020) [VFF WEB+DL].mkv", prof=2),
         movie(7, "Lourd", "Lourd (2020) [VFF WEB+DL].mkv"),
         movie(1, "Bon", "Bon (2020) [VFF HDR10].mkv"),
         movie(2, "Ecart", "Ecart (2020) [VFQ].mkv", "Ecart.2020.vieux", tags=[2, 1, 99]),
@@ -64,12 +70,17 @@ RADARR = {
         event("grabbed", 2, "Ecart.2021.JAMAIS.IMPORTE", "zz", "2024-05-01T00:00:00Z", ["VFQ"]),
         event("grabbed", 2, "Ecart.2020.VFF.HDR10-GRP", "AB", "2024-03-01T00:00:00Z", ["VFF", "HDR10", "Rejet"]),
         event("grabbed", 1, "Bon.2020.TRUEFRENCH.HDR10", "cd", "2024-02-01T00:00:00Z", ["VFF", "HDR10"]),
+        event("grabbed", 8, "Refait.2020.VFF.HDR10", "l8", "2024-01-01T00:00:00Z", ["VFF", "HDR10"]),
+        event("grabbed", 9, "Autre.2020.VFF.HDR10", "l9", "2024-01-01T00:00:00Z", ["VFF", "HDR10"]),
         event("grabbed", 6, "Leger.2020.VFF.HDR10", "l6", "2024-01-01T00:00:00Z", ["VFF", "HDR10"]),
         event("grabbed", 7, "Lourd.2020.VFF.HDR10", "l7", "2024-01-01T00:00:00Z", ["VFF", "HDR10"]),
         event("grabbed", 2, "Ecart.2020.VFQ", "ef", "2024-01-01T00:00:00Z", ["VFQ"])],
     "downloadFolderImported": [
         event("downloadFolderImported", 2, "x", "ab", "2024-03-02T00:00:00Z", file_id=102),
         event("downloadFolderImported", 1, "x", "CD", "2024-02-02T00:00:00Z", file_id=101),
+        # Identifiants différents des fichiers actuels (108 et 109)
+        event("downloadFolderImported", 8, "x", "l8", "2024-01-02T00:00:00Z", file_id=88) | quality("Bluray-1080p"),
+        event("downloadFolderImported", 9, "x", "l9", "2024-01-02T00:00:00Z", file_id=89) | quality("Bluray-1080p"),
         event("downloadFolderImported", 6, "x", "l6", "2024-01-02T00:00:00Z", file_id=106),
         event("downloadFolderImported", 7, "x", "l7", "2024-01-02T00:00:00Z", file_id=107),
         event("downloadFolderImported", 2, "x", "ef", "2024-01-02T00:00:00Z", file_id=99)],
@@ -193,7 +204,7 @@ class Arr(unittest.TestCase):
 
     def test_end_to_end(self):
         root = Path(TMP.name, "arr")
-        for f in ("Leger/Leger (2020) [VFF WEB+DL].mkv", "Lourd/Lourd (2020) [VFF WEB+DL].mkv",
+        for f in ("Refait/Refait (2020) [VFF].mkv", "Autre/Autre (2020) [VFF].mkv", "Leger/Leger (2020) [VFF WEB+DL].mkv", "Lourd/Lourd (2020) [VFF WEB+DL].mkv",
                   "Bon/Bon (2020) [VFF HDR10].mkv", "Ecart/Ecart (2020) [VFQ].mkv", "Scene/Scene (2020) [WEB+DL].mkv",
                   "Inconnu/Inconnu (2020) [VFF].mkv", "VFQ Story/Season 1/VFQ Story - S01E01 WEB+DL GRP.mkv", "Seul/Seul.mkv"):
             make(root / f, [("fre", "default", "")])
@@ -230,6 +241,9 @@ class Arr(unittest.TestCase):
         self.assertEqual(found("Lourd"), [
             ("custom_formats", "Manquant dans le nom : HDR10 (release : Lourd.2020.VFF.HDR10)"),
             ("custom_formats", "En trop dans le nom : WEB/DL (release : Lourd.2020.VFF.HDR10)")])
+        self.assertEqual(found("Refait"), [
+            ("custom_formats", "Manquant dans le nom : HDR10 (release probable : Refait.2020.VFF.HDR10)")])
+        self.assertEqual([i[0] for i in found("Autre")], ["arr_no_release"])     # autre qualité : autre fichier
         light = win.arr_html(next(m for p, m in win.medias.items() if "Leger" in p))
         self.assertIn("Profil de qualité : Léger", light)
         self.assertIn("non appliqués par ce profil : HDR10, WEB/DL", light)
@@ -254,7 +268,7 @@ class Arr(unittest.TestCase):
             for _ in range(times):
                 win.tag_filter.list.itemClicked.emit(items[tag])
             return {win.proxy.index(r, 0).data().split(" (")[0].split(" - ")[0] for r in range(win.proxy.rowCount())}
-        everything = {"Ecart", "Inconnu", "Lourd", "Scene", "Seul.mkv", "VFQ Story"}
+        everything = {"Autre", "Refait", "Ecart", "Inconnu", "Lourd", "Scene", "Seul.mkv", "VFQ Story"}
         self.assertFalse(win.tag_filter.isHidden())
         self.assertEqual(click("4k"), {"Ecart"})                       # inclure
         self.assertEqual(click("anime"), {"Ecart", "VFQ Story"})       # l'un ou l'autre
@@ -272,7 +286,7 @@ class Arr(unittest.TestCase):
         win.tag_filter.clear()
         self.assertEqual(click("4k", 2), everything - {"Ecart"})       # exclure
         self.assertEqual(click("4k"), everything)                      # neutre
-        self.assertEqual(click(""), {"Inconnu", "Lourd", "Scene", "Seul.mkv"})  # sans tag
+        self.assertEqual(click(""), {"Autre", "Refait", "Inconnu", "Lourd", "Scene", "Seul.mkv"})  # sans tag
         win.tag_filter.set_tags(["autre"])
         win.tag_filter.set_tags([])
         self.assertEqual(win.tag_filter.state, {})                     # tag disparu : filtre oublié
