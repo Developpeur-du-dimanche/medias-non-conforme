@@ -4,7 +4,8 @@ import os
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (
     QAbstractItemView, QCheckBox, QDialog, QDialogButtonBox, QFileDialog, QGridLayout, QHBoxLayout, QHeaderView, QLabel,
-    QLineEdit, QMessageBox, QPushButton, QTableWidget, QTableWidgetItem, QVBoxLayout)
+    QLineEdit, QMessageBox, QPushButton, QScrollArea, QTableWidget, QTableWidgetItem,
+    QVBoxLayout)
 
 from . import fixer, languages
 from .audioplayer import listen
@@ -15,6 +16,7 @@ from .subtitles import EXTERNAL_EXTS, detect_charset, guess_from_name
 from .subviewer import show_subtitles
 
 PREVIEW_MAX = 1000
+MESSAGE_LINES = 6  # hauteur du récapitulatif d'un fichier, au-delà il défile
 NO_MKVTOOLNIX = "MKVToolNix est introuvable : seul le renommage est possible."
 
 
@@ -114,6 +116,12 @@ class EditDialog(_FixDialog):
         actions.addStretch()
         lay.addLayout(actions)
         self._footer(lay, [media])
+        # Hauteur fixe : le récapitulatif s'allonge à chaque case cochée et ne doit pas réduire le tableau.
+        self.message.setAlignment(Qt.AlignTop | Qt.AlignLeft)
+        scroll = QScrollArea(widgetResizable=True, frameShape=QScrollArea.NoFrame)
+        scroll.setFixedHeight(self.message.fontMetrics().lineSpacing() * MESSAGE_LINES + 4)
+        lay.replaceWidget(self.message, scroll)
+        scroll.setWidget(self.message)
         if not self.editable:
             self.network.hide()
             self.backup.hide()
@@ -246,18 +254,20 @@ class EditDialog(_FixDialog):
         self.ok.setEnabled(not problem and not fixer.is_empty(change))
         lines = fixer.describe_change(self.media, change)
         text = problem or "\n".join("→ " + x for x in lines)
+        notes = []  # avant la liste, pour rester visibles sans défiler
         if not text:
             text = ("Modifiez le nom ou les pistes ci-dessus." if self.editable else
                     "Pistes modifiables uniquement pour les MKV lisibles, avec MKVToolNix installé.")
         elif (change["remove"] or change["add"]) and not problem:
-            text += "\nAjouter ou supprimer des pistes réécrit le fichier (sans réencodage) : prévoir l'espace disque."
+            notes.append("Ajouter ou supprimer des pistes réécrit le fichier (sans réencodage) : prévoir l'espace disque.")
         if self.linked and not problem and (change["edits"] or change["remove"] or change["add"]):
-            text += ("\nFichier lié (hardlink) : il sera ignoré." if self.skip_hardlinks() else
-                     f"\nFichier lié (hardlink) : le lien sera rompu, l'autre fichier reste intact "
-                     f"(+{self.media['size'] / 1073741824:.1f} Go sur le disque).")
+            notes.append("Fichier lié (hardlink) : il sera ignoré." if self.skip_hardlinks() else
+                         f"Fichier lié (hardlink) : le lien sera rompu, l'autre fichier reste intact "
+                         f"(+{self.media['size'] / 1073741824:.1f} Go sur le disque).")
         elif not problem and self.to_copy([(self.media, change)]):
-            text += (f"\nFichier réseau : modifié sur une copie ({self.media['size'] / 1073741824:.1f} Go), "
-                     "au cas où il serait lié à un torrent.")
+            notes.append(f"Fichier réseau : modifié sur une copie ({self.media['size'] / 1073741824:.1f} Go), "
+                         "au cas où il serait lié à un torrent.")
+        text = "\n".join([*notes, text])
         self.message.setTextFormat(Qt.PlainText)
         self.message.setText(text)
 
