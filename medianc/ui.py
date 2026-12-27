@@ -1,0 +1,1088 @@
+import copy
+import json
+import os
+import subprocess
+import sys
+import time
+import uuid
+from collections import Counter
+from pathlib import Path
+
+from PySide6.QtCore import (QAbstractTableModel, QModelIndex, QSortFilterProxyModel, QStandardPaths,
+                            Qt, QTimer, Signal)
+from PySide6.QtGui import QAction, QColor, QPalette
+from PySide6.QtWidgets import (
+    QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog,
+    QFrame, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow, QMenu, QMessageBox,
+    QProgressBar, QPushButton, QScrollArea, QSplitter, QTableView, QTableWidget, QTableWidgetItem,
+    QTextBrowser, QToolButton, QVBoxLayout, QWidget)
+
+from . import arr, fixer, languages, report, rules
+from .arrdialog import ArrDialog, SyncThread
+from .audioplayer import listen
+from .fixdialogs import BatchFixDialog, EditDialog, _FixDialog
+from .ignored import IgnoreStore
+from .langedit import LangCompleter
+from .library import Library, normalize
+from .probe import find_tool
+from .scanner import ScanThread
+from .subviewer import show_subtitles
+from .tagfilter import TagFilter
+
+STYLE = """
+* { font-size: 13px; }
+QMainWindow, QDialog { background: #1b1d22; }
+QLineEdit, QComboBox { background: #15171b; border: 1px solid #3a3e47; border-radius: 5px; padding: 5px 7px; }
+QLineEdit:focus, QComboBox:focus { border-color: #5b9dd9; }
+QLineEdit[bad="true"] { border-color: #e0655f; }
+QPushButton { background: #2b2f37; border: 1px solid #3a3e47; border-radius: 5px; padding: 6px 14px; }
+QPushButton:hover { background: #353a44; }
+QPushButton:focus { border-color: #5b9dd9; }
+QPushButton:disabled { color: #6b7078; }
+QPushButton#primary { background: #2f6fa8; border-color: #2f6fa8; color: white; font-weight: 600; }
+QPushButton#primary:hover { background: #3a7fbc; }
+QTableView, QTableWidget, QTreeWidget, QListWidget, QTextBrowser { background: #15171b; alternate-background-color: #191b20;
+    border: 1px solid #2c3038; border-radius: 5px; gridline-color: #24272e; }
+QHeaderView::section { background: #22252b; border: 0; border-right: 1px solid #2c3038; padding: 6px; }
+QScrollArea { border: 0; }
+QTabBar::tab { background: #22252b; padding: 7px 14px; border-top-left-radius: 5px; border-top-right-radius: 5px; }
+QTabBar::tab:selected { background: #353a44; }
+QTabWidget::pane { border: 1px solid #2c3038; }
+QLabel#dim { color: #9aa0aa; }
+QLabel#title { font-weight: 600; font-size: 14px; }
+QLabel#count { color: #f0b45a; font-weight: 600; }
+QFrame#rule { border-bottom: 1px solid #2c3038; }
+QProgressBar { border: 0; background: #2b2f37; border-radius: 3px; max-height: 10px; min-height: 10px; }
+QProgressBar::chunk { background: #5b9dd9; border-radius: 3px; }
+"""
+
+
+def data_dir():
+    base = os.environ.get("MEDIANC_DATA") or os.path.join(
+        QStandardPaths.writableLocation(QStandardPaths.GenericDataLocation), "MediaNonConforme")
+    os.makedirs(base, exist_ok=True)
+    return Path(base)
+
+
+def load_config(path):
+    config = {"root": "", "recursive": True, "network_copy": True, "arr": [], "rules": rules.default_config()}
+    try:
+        saved = json.loads(path.read_text("utf-8"))
+        config["root"] = str(saved.get("root", ""))
+        config["recursive"] = bool(saved.get("recursive", True))
+        config["network_copy"] = bool(saved.get("network_copy", True))
+        config["arr"] = [{k: str(i[k]) for k in ("id", "name", "url", "key")} for i in saved.get("arr", [])]
+        for rid, c in config["rules"]["builtin"].items():
+            old = saved["rules"]["builtin"].get(rid)
+            if old:
+                c["enabled"] = bool(old["enabled"])
+                c["params"].update({k: v for k, v in old["params"].items() if k in c["params"]})
+        for r in saved["rules"]["custom"]:
+            if not any(rules.validate_condition(r["scope"], c) for c in r["conditions"]):
+                config["rules"]["custom"].append(r)
+    except FileNotFoundError:
+        pass
+    except (ValueError, KeyError, TypeError, AttributeError):
+        path.replace(path.with_suffix(".invalide.json"))
+    return config
+
+
+def remaining(elapsed, fraction):
+    """Temps restant estimé, ou '' tant que l'estimation n'a pas de sens."""
+    if elapsed < 3 or not 0.01 < fraction < 1:
+        return ""
+    seconds = elapsed * (1 - fraction) / fraction
+    if seconds < 60:
+        return "moins d'une minute restante"
+    minutes = round(seconds / 60)
+    return f"environ {minutes // 60} h {minutes % 60:02} restantes" if minutes >= 60 else f"environ {minutes} min restantes"
+
+
+class ResultModel(QAbstractTableModel):
+    HEADERS = ["Fichier", "État", "Problèmes", "Critères", "Tags", "Dossier"]
+    TAGS = 4
+
+    def __init__(self):
+        super().__init__()
+        self.rows = []  # (média, problèmes)
+
+    def set_rows(self, rows):
+        self.beginResetModel()
+        self.rows = rows
+        self.endResetModel()
+
+    def rowCount(self, parent=QModelIndex()):
+        return 0 if parent.isValid() else len(self.rows)
+
+    def columnCount(self, parent=QModelIndex()):
+        return len(self.HEADERS)
+
+    def headerData(self, section, orientation, role=Qt.DisplayRole):
+        if role == Qt.DisplayRole and orientation == Qt.Horizontal:
+            return self.HEADERS[section]
+
+    def data(self, index, role=Qt.DisplayRole):
+        media, issues = self.rows[index.row()]
+        col = index.column()
+        if role in (Qt.DisplayRole, Qt.ToolTipRole):
+            if col == 0:
+                return media["name"]
+            if col == 1:
+                return media.get("status", "")
+            if col == 2:
+                return len(issues) if role == Qt.DisplayRole else None
+            if col == 3:
+                sep = " · " if role == Qt.DisplayRole else "\n"
+                return sep.join(dict.fromkeys(i[1] for i in issues))
+            if col == self.TAGS:
+                return (", " if role == Qt.DisplayRole else "\n").join(arr.tags(media))
+            return media["folder"]
+        if role == Qt.TextAlignmentRole and col == 2:
+            return Qt.AlignCenter
+        if role == Qt.ForegroundRole:
+            if col == 1:
+                return QColor("#7cc48a")
+            if col == 2 and issues:
+                return QColor("#f0b45a")
+
+
+class RuleRow(QFrame):
+    changed = Signal()
+    edit = Signal()
+    remove = Signal()
+
+    def __init__(self, label, config, params=(), custom=False, tooltip=""):
+        super().__init__(objectName="rule")
+        self.config = config
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(2, 7, 6, 7)
+        top = QHBoxLayout()
+        self.box = QCheckBox(label, checked=config["enabled"], toolTip=tooltip or label)
+        self.box.toggled.connect(self._toggle)
+        self.count = QLabel(objectName="count", toolTip="Fichiers concernés")
+        top.addWidget(self.box, 1)
+        top.addWidget(self.count)
+        if custom:
+            for text, tip, sig in (("✎", "Modifier", self.edit), ("✕", "Supprimer", self.remove)):
+                b = QToolButton(text=text, toolTip=tip, autoRaise=True)
+                b.clicked.connect(sig)
+                top.addWidget(b)
+        lay.addLayout(top)
+
+        self.body = QWidget()
+        form = QVBoxLayout(self.body)
+        form.setContentsMargins(22, 0, 0, 0)
+        for p in params:
+            value = config["params"][p.key]
+            if isinstance(p.default, bool):
+                w = QCheckBox(p.label, checked=value)
+                w.toggled.connect(lambda v, k=p.key: self._param(k, v))
+            else:
+                caption = QLabel(p.label, objectName="dim")
+                form.addWidget(caption)
+                w = QLineEdit(value, placeholderText=p.hint)
+                caption.setBuddy(w)
+                w.textChanged.connect(lambda v, p=p, w=w: self._text(p, v, w))
+                if p.langs:
+                    LangCompleter(w, multi=True)
+                self._mark(p, value, w)
+            form.addWidget(w)
+        lay.addWidget(self.body)
+        self.has_params = bool(params)
+        self.body.setVisible(self.has_params and config["enabled"])
+
+    def _toggle(self, on):
+        self.config["enabled"] = on
+        self.body.setVisible(self.has_params and on)
+        self.changed.emit()
+
+    def _param(self, key, value):
+        self.config["params"][key] = value
+        self.changed.emit()
+
+    def _mark(self, param, value, widget):
+        """Encadre le champ en rouge si la valeur est invalide."""
+        bad = languages.list_error(value) if param.langs else ""
+        if param.regex:
+            try:
+                rules.re.compile(value)
+            except rules.re.error as e:
+                bad = f"Regex invalide : {e}"
+        widget.setProperty("bad", bool(bad))
+        widget.setToolTip(bad)
+        widget.style().polish(widget)
+
+    def _text(self, param, value, widget):
+        self._mark(param, value, widget)
+        self._param(param.key, value)
+
+    def set_count(self, n):
+        self.count.setText(str(n) if n else "")
+
+
+class ConditionRow(QWidget):
+    remove = Signal(object)
+
+    def __init__(self, scope, cond=None):
+        super().__init__()
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        self.field, self.op = QComboBox(), QComboBox()
+        self.value = QLineEdit(placeholderText="Valeur")
+        delete = QToolButton(text="✕", toolTip="Retirer la condition", autoRaise=True)
+        delete.clicked.connect(lambda: self.remove.emit(self))
+        for w, stretch in ((self.field, 2), (self.op, 2), (self.value, 3), (delete, 0)):
+            lay.addWidget(w, stretch)
+        self.field.currentIndexChanged.connect(self._fill_ops)
+        self.op.currentIndexChanged.connect(self._op_changed)
+        self.set_scope(scope)
+        if cond:
+            self.field.setCurrentIndex(self.field.findData(cond["field"]))
+            self.op.setCurrentIndex(self.op.findData(cond["op"]))
+            self.value.setText(cond["value"])
+
+    def _is_lang(self):
+        return self.field.currentData() == "lang" and self.op.currentData() in ("eq", "ne")
+
+    def _op_changed(self):
+        self.value.setEnabled(self.op.currentData() not in rules.NO_VALUE_OPS)
+        if self._is_lang() and not self.value.completer():
+            LangCompleter(self.value)
+        elif not self._is_lang() and self.value.completer():
+            self.value.completer().deleteLater()
+            self.value.setCompleter(None)
+
+    def problem(self):
+        """Erreur de langue ; les autres sont vues par rules.validate_condition."""
+        return languages.input_error(self.value.text()) if self._is_lang() else ""
+
+    def set_scope(self, scope):
+        self.scope = scope
+        keep = self.field.currentData()
+        self.field.blockSignals(True)
+        self.field.clear()
+        for key, (label, _, _) in rules.FIELDS[scope].items():
+            self.field.addItem(label, key)
+        self.field.setCurrentIndex(max(0, self.field.findData(keep)))
+        self.field.blockSignals(False)
+        self._fill_ops()
+
+    def _fill_ops(self):
+        key = self.field.currentData()
+        keep = self.op.currentData()
+        self.op.clear()
+        for op, label in rules.OPS[rules.FIELDS[self.scope][key][1]].items():
+            self.op.addItem(label, op)
+        self.op.setCurrentIndex(max(0, self.op.findData(keep)))
+        self.value.setPlaceholderText({
+            "flags": "ex. " + ", ".join(list(rules.FLAGS.values())[:3]),
+            "lang": "ex. fr, en, fr-CA", "codec": "ex. hevc, eac3, subrip", "ext": "ex. mkv",
+        }.get(key, "Valeur"))
+
+    def get(self):
+        value = languages.resolve(self.value.text()) if self._is_lang() else self.value.text()
+        return {"field": self.field.currentData(), "op": self.op.currentData(), "value": value}
+
+
+class CustomRuleDialog(QDialog):
+    def __init__(self, parent, rule=None):
+        super().__init__(parent)
+        self.setWindowTitle("Modifier le critère" if rule else "Nouveau critère")
+        self.setMinimumWidth(660)
+        self.rule = copy.deepcopy(rule) if rule else {
+            "id": uuid.uuid4().hex, "label": "", "enabled": True, "scope": "file",
+            "match": "all", "conditions": [{"field": "name", "op": "contains", "value": ""}]}
+        lay = QVBoxLayout(self)
+        self.label = QLineEdit(self.rule["label"], placeholderText="Nom du critère, ex. « Audio DTS stéréo »")
+        lay.addWidget(self.label)
+        line = QHBoxLayout()
+        self.scope, self.match = QComboBox(), QComboBox()
+        for k, v in rules.SCOPES.items():
+            self.scope.addItem(v, k)
+        self.match.addItem("toutes les conditions", "all")
+        self.match.addItem("au moins une condition", "any")
+        self.scope.setCurrentIndex(self.scope.findData(self.rule["scope"]))
+        self.match.setCurrentIndex(self.match.findData(self.rule["match"]))
+        for w in (QLabel("Signaler si"), self.scope, QLabel("remplit"), self.match):
+            line.addWidget(w)
+        line.addStretch()
+        lay.addLayout(line)
+        self.rows, self.conds = [], QVBoxLayout()
+        lay.addLayout(self.conds)
+        for c in self.rule["conditions"]:
+            self._add(c)
+        add = QPushButton("+ Condition", autoDefault=False)
+        add.clicked.connect(lambda: self._add())
+        lay.addWidget(add, 0, Qt.AlignLeft)
+        self.error = QLabel(wordWrap=True)
+        self.error.setStyleSheet("color:#e0655f")
+        lay.addWidget(self.error)
+        lay.addStretch()
+        buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
+        buttons.button(QDialogButtonBox.Save).setText("Enregistrer")
+        buttons.button(QDialogButtonBox.Cancel).setText("Annuler")
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        lay.addWidget(buttons)
+        self.scope.currentIndexChanged.connect(
+            lambda: [r.set_scope(self.scope.currentData()) for r in self.rows])
+
+    def _add(self, cond=None):
+        row = ConditionRow(self.scope.currentData(), cond)
+        row.remove.connect(self._remove)
+        self.rows.append(row)
+        self.conds.addWidget(row)
+
+    def _remove(self, row):
+        if len(self.rows) > 1:
+            self.rows.remove(row)
+            row.deleteLater()
+
+    def accept(self):
+        scope, conds = self.scope.currentData(), [r.get() for r in self.rows]
+        for row, c in zip(self.rows, conds):
+            if row._is_lang():
+                row.value.setText(c["value"])
+            problem = rules.validate_condition(scope, c) or row.problem()
+            if problem:
+                self.error.setText(problem)
+                return
+        self.rule.update(scope=scope, match=self.match.currentData(), conditions=conds)
+        self.rule["label"] = self.label.text().strip() or rules.describe_custom(self.rule)
+        super().accept()
+
+
+class MainWindow(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("Médias non conformes")
+        self.resize(1320, 820)
+        self.setAcceptDrops(True)
+        self.dir = data_dir()
+        self.config_path = self.dir / "config.json"
+        self.db_path = str(self.dir / "medias.sqlite")
+        self.config = load_config(self.config_path)
+        _FixDialog.network_copy = self.config["network_copy"]
+        self.arr = arr.ArrStore(self.dir / "arr.json")
+        self.arr.configure(self.config["arr"])
+        self.ignored = IgnoreStore(self.dir / "ignores.json")
+        self.medias, self.issues, self.hidden = {}, {}, {}   # chemin -> média / problèmes / problèmes ignorés
+        self.loaded_scope = None
+        self.active, self.thread, self.last_scan = [], None, None
+        self._build()
+        self.eval_timer = QTimer(self, singleShot=True, interval=300)
+        self.eval_timer.timeout.connect(self.reevaluate)
+        self.table_timer = QTimer(self, singleShot=True, interval=1000)
+        self.table_timer.timeout.connect(self.refresh)
+        self.load_library()
+
+    # --- Construction ---
+    def _build(self):
+        central = QWidget()
+        self.setCentralWidget(central)
+        root = QVBoxLayout(central)
+        root.setContentsMargins(14, 12, 14, 10)
+
+        bar = QHBoxLayout()
+        self.path = QLineEdit(self.config["root"],
+                              placeholderText="Dossier à analyser (saisir, parcourir ou glisser-déposer)")
+        self.path.returnPressed.connect(self.toggle_scan)
+        self.path.editingFinished.connect(self.load_library)
+        browse = QPushButton("Parcourir…")
+        browse.clicked.connect(self.browse)
+        self.recursive = QCheckBox("Sous-dossiers", checked=self.config["recursive"])
+        self.recursive.toggled.connect(lambda: self.load_library())
+        self.reread = QCheckBox("Tout relire", toolTip="Relire aussi les fichiers inchangés depuis le dernier scan")
+        self.scan_btn = QPushButton("Scanner", objectName="primary")
+        self.scan_btn.clicked.connect(self.toggle_scan)
+        self.arr_btn = QPushButton("Radarr / Sonarr…")
+        self.arr_btn.clicked.connect(self.open_arr)
+        bar.addWidget(self.path, 1)
+        for w in (browse, self.recursive, self.reread, self.arr_btn, self.scan_btn):
+            bar.addWidget(w)
+        root.addLayout(bar)
+
+        split = QSplitter(Qt.Horizontal, childrenCollapsible=False)
+        root.addWidget(split, 1)
+
+        left = QWidget()
+        ll = QVBoxLayout(left)
+        ll.setContentsMargins(0, 6, 6, 0)
+        ll.addWidget(QLabel("Critères", objectName="title"))
+        area = QScrollArea(widgetResizable=True)
+        area.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        holder = QWidget()
+        self.rule_lay = QVBoxLayout(holder)
+        self.rule_lay.setContentsMargins(0, 0, 0, 0)
+        self.rule_lay.setSpacing(0)
+        area.setWidget(holder)
+        ll.addWidget(area, 1)
+        add = QPushButton("+ Critère personnalisé")
+        add.clicked.connect(self.add_custom)
+        ll.addWidget(add)
+        split.addWidget(left)
+
+        self.rule_rows = {}
+        for r in rules.BUILTIN:
+            row = RuleRow(r.label, self.config["rules"]["builtin"][r.id], r.params)
+            row.changed.connect(self.rules_changed)
+            self.rule_rows[r.id] = row
+            self.rule_lay.addWidget(row)
+        self.custom_lay = QVBoxLayout()
+        self.custom_lay.setSpacing(0)
+        self.rule_lay.addLayout(self.custom_lay)
+        self.rule_lay.addStretch()
+        for r in self.config["rules"]["custom"]:
+            self._add_custom_row(r)
+
+        right = QSplitter(Qt.Vertical, childrenCollapsible=False)
+        split.addWidget(right)
+        split.setSizes([370, 950])
+        split.setStretchFactor(1, 1)
+
+        top = QWidget()
+        tl = QVBoxLayout(top)
+        tl.setContentsMargins(6, 6, 0, 0)
+        filters = QHBoxLayout()
+        self.view_filter = QComboBox()
+        for text, key in (("Non conformes", "bad"), ("Non conformes nouveaux ou modifiés", "recent"),
+                          ("Problèmes ignorés", "ignored"), ("Tous les fichiers", "all")):
+            self.view_filter.addItem(text, key)
+        self.rule_filter = QComboBox(sizeAdjustPolicy=QComboBox.AdjustToMinimumContentsLengthWithIcon,
+                                     minimumContentsLength=22)
+        self.search = QLineEdit(placeholderText="Rechercher un fichier ou un dossier", clearButtonEnabled=True)
+        self.view_filter.currentIndexChanged.connect(self.refresh)
+        self.rule_filter.currentIndexChanged.connect(self.refresh)
+        self.search.textChanged.connect(lambda: self.table_timer.start(200))
+        self.fix_btn = QPushButton("Corriger…", toolTip="Corriger les fichiers sélectionnés (Ctrl+A pour tout prendre)")
+        self.fix_btn.clicked.connect(self.fix_selection)
+        self.ignore_btn = QPushButton("Ignorer", toolTip="Ne plus signaler un problème sur les fichiers sélectionnés")
+        ignore_menu = QMenu(self)
+        ignore_menu.aboutToShow.connect(lambda: (ignore_menu.clear(), self.fill_ignore_menu(ignore_menu)))
+        self.ignore_btn.setMenu(ignore_menu)
+        self.export_btn = QPushButton("Exporter", toolTip="Exporte les fichiers et problèmes affichés")
+        menu = QMenu(self)
+        for text, kind in (("Rapport HTML…", "html"), ("Tableau CSV (Excel)…", "csv")):
+            menu.addAction(QAction(text, self, triggered=lambda _=False, k=kind: self.export(k)))
+        self.export_btn.setMenu(menu)
+        filters.addWidget(self.view_filter)
+        filters.addWidget(self.rule_filter)
+        self.tag_filter = TagFilter()
+        self.tag_filter.changed.connect(self.refresh)
+        filters.addWidget(self.tag_filter)
+        filters.addStretch()
+        filters.addWidget(self.fix_btn)
+        filters.addWidget(self.ignore_btn)
+        filters.addWidget(self.export_btn)
+        tl.addLayout(filters)
+        tl.addWidget(self.search)
+
+        self.model = ResultModel()
+        self.proxy = QSortFilterProxyModel(sortCaseSensitivity=Qt.CaseInsensitive)
+        self.proxy.setSourceModel(self.model)
+        self.table = QTableView(sortingEnabled=True, alternatingRowColors=True, showGrid=False, wordWrap=False)
+        self.table.setModel(self.proxy)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        self.table.verticalHeader().hide()
+        self.table.sortByColumn(0, Qt.AscendingOrder)
+        for col, width in enumerate((290, 70, 85, 200, 110)):
+            self.table.setColumnWidth(col, width)
+        self.table.horizontalHeader().setSectionResizeMode(5, QHeaderView.Stretch)
+        self.table.selectionModel().currentRowChanged.connect(self.show_details)
+        self.table.selectionModel().selectionChanged.connect(lambda *_: self.update_fix_button())
+        self.table.doubleClicked.connect(lambda i: self.reveal(self._media_at(i)))
+        self.table.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.table.customContextMenuRequested.connect(self.context_menu)
+        tl.addWidget(self.table, 1)
+        right.addWidget(top)
+
+        bottom = QSplitter(Qt.Horizontal, childrenCollapsible=False)
+        self.detail = QTextBrowser(openLinks=False)
+        # Différé : l'action remplace le contenu du panneau qui émet le signal.
+        self.detail.anchorClicked.connect(lambda url: QTimer.singleShot(0, lambda: self.detail_link(url)))
+        heads = ["Type", "N°", "Langue", "Titre", "Codec", "Flags", "Détails"]
+        self.tracks = QTableWidget(0, len(heads), showGrid=False, alternatingRowColors=True)
+        self.tracks.setHorizontalHeaderLabels(heads)
+        self.tracks.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.tracks.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.tracks.verticalHeader().hide()
+        self.tracks.horizontalHeader().setStretchLastSection(True)
+        bottom.addWidget(self.detail)
+        self.tracks.setToolTip("Double-cliquer sur une piste pour l'écouter ou lire ses sous-titres")
+        self.tracks.cellDoubleClicked.connect(lambda row, _col: self.open_track(row))
+        self.subs_btn = QPushButton("Voir les sous-titres…", enabled=False)
+        self.subs_btn.clicked.connect(lambda: self.open_track(self.tracks.currentRow(), "subtitle"))
+        self.listen_btn = QPushButton("Écouter l'audio…", enabled=False)
+        self.listen_btn.clicked.connect(lambda: self.open_track(self.tracks.currentRow(), "audio"))
+        tracks_box = QWidget()
+        bl = QVBoxLayout(tracks_box)
+        bl.setContentsMargins(0, 0, 0, 0)
+        bl.addWidget(self.tracks, 1)
+        actions = QHBoxLayout()
+        actions.addWidget(self.listen_btn)
+        actions.addWidget(self.subs_btn)
+        actions.addStretch()
+        bl.addLayout(actions)
+        bottom.addWidget(tracks_box)
+        bottom.setSizes([400, 550])
+        right.addWidget(bottom)
+        right.setSizes([500, 230])
+
+        foot = QHBoxLayout()
+        self.status = QLabel()
+        self.changes_btn = QPushButton("Voir les supprimés et erreurs", visible=False)
+        self.changes_btn.clicked.connect(self.show_changes)
+        self.progress = QProgressBar(textVisible=False, visible=False)
+        foot.addWidget(self.status, 1)
+        foot.addWidget(self.changes_btn)
+        foot.addWidget(self.progress, 1)
+        root.addLayout(foot)
+
+    # --- Critères ---
+    def _add_custom_row(self, rule, index=-1):
+        row = RuleRow(rule["label"], rule, custom=True, tooltip=rules.describe_custom(rule))
+        row.changed.connect(self.rules_changed)
+        row.edit.connect(lambda: self.edit_custom(rule["id"]))
+        row.remove.connect(lambda: self.remove_custom(rule["id"]))
+        self.rule_rows[rule["id"]] = row
+        self.custom_lay.insertWidget(index, row)
+
+    def add_custom(self):
+        d = CustomRuleDialog(self)
+        if d.exec():
+            self.config["rules"]["custom"].append(d.rule)
+            self._add_custom_row(d.rule)
+            self.rules_changed()
+
+    def edit_custom(self, rid):
+        custom = self.config["rules"]["custom"]
+        i = next(i for i, r in enumerate(custom) if r["id"] == rid)
+        d = CustomRuleDialog(self, custom[i])
+        if d.exec():
+            custom[i] = d.rule
+            self.rule_rows.pop(rid).deleteLater()
+            self._add_custom_row(d.rule, i)
+            self.rules_changed()
+
+    def remove_custom(self, rid):
+        custom = self.config["rules"]["custom"]
+        label = next(r["label"] for r in custom if r["id"] == rid)
+        if QMessageBox.question(self, "Supprimer", f"Supprimer le critère « {label} » ?") != QMessageBox.Yes:
+            return
+        custom[:] = [r for r in custom if r["id"] != rid]
+        self.rule_rows.pop(rid).deleteLater()
+        self.ignored.forget_rule(rid)
+        self.ignored.save()
+        self.rules_changed()
+
+    def rules_changed(self):
+        self.save_config()
+        self.eval_timer.start()
+
+    def evaluate(self, media):
+        path = media["path"]
+        self.issues[path], self.hidden[path] = self.ignored.split(path, rules.evaluate(media, self.active))
+
+    def reevaluate(self):
+        self.active = rules.active_rules(self.config["rules"])
+        self.issues, self.hidden = {}, {}
+        for m in self.medias.values():
+            self.evaluate(m)
+        keep = self.rule_filter.currentData()
+        self.rule_filter.blockSignals(True)
+        self.rule_filter.clear()
+        self.rule_filter.addItem("Tous les critères", None)
+        for rid, label, _ in self.active:
+            self.rule_filter.addItem(label, rid)
+        self.rule_filter.setCurrentIndex(max(0, self.rule_filter.findData(keep)))
+        self.rule_filter.blockSignals(False)
+        self.tag_filter.set_tags(t for c in self.arr.contexts.values() for f in c.data["files"] for t in f.get("tags", []))
+        self.tag_filter.setVisible(self.tag_filter.list.count() > 0)
+        self.refresh()
+
+    # --- Résultats ---
+    def refresh(self):
+        selected = self._media_at(self.table.currentIndex())
+        view, rid = self.view_filter.currentData(), self.rule_filter.currentData()
+        needle = rules.fold(self.search.text().strip())
+        rows = []
+        for path, m in self.medias.items():
+            issues = (self.hidden if view == "ignored" else self.issues).get(path, [])
+            if rid:
+                issues = [i for i in issues if i[0] == rid]
+            if not issues and (view != "all" or rid):
+                continue
+            if view == "recent" and not m.get("status"):
+                continue
+            if self.tag_filter.state and not self.tag_filter.accepts(arr.tags(m)):
+                continue
+            if needle and needle not in rules.fold(path):
+                continue
+            rows.append((m, issues))
+        self.model.set_rows(rows)
+        self.table.setColumnHidden(ResultModel.TAGS, not self.arr.contexts)
+        counts = Counter(r for issues in self.issues.values() for r in {i[0] for i in issues})
+        for key, row in self.rule_rows.items():
+            row.set_count(counts[key])
+        self.export_btn.setEnabled(any(i for _, i in rows))
+        if selected:
+            for i, (m, _) in enumerate(rows):
+                if m["path"] == selected["path"]:
+                    self.table.setCurrentIndex(self.proxy.mapFromSource(self.model.index(i, 0)))
+                    break
+        self.show_details(self.table.currentIndex())
+        self.update_fix_button()
+        self.update_status()
+
+    def update_status(self, prefix=""):
+        if self.thread:
+            return
+        if not self.medias:
+            self.status.setText("Choisissez un dossier puis lancez un scan.")
+            return
+        bad = sum(1 for i in self.issues.values() if i)
+        text = f"{bad} non conforme(s) sur {len(self.medias)} · {self.model.rowCount()} affiché(s)"
+        ignored = sum(1 for i in self.hidden.values() if i)
+        if ignored:
+            text += f" · {ignored} avec problèmes ignorés"
+        if self.last_scan:
+            s = self.last_scan
+            text += (f"   |   Dernier scan : {s['new']} nouveau(x), {s['modified']} modifié(s), "
+                     f"{len(s['removed'])} supprimé(s)")
+            if s["errors"]:
+                text += f", {len(s['errors'])} emplacement(s) inaccessible(s)"
+            if s["stopped"]:
+                text += " (interrompu)"
+        self.status.setText(text)
+
+    def _media_at(self, index):
+        return self.model.rows[self.proxy.mapToSource(index).row()][0] if index.isValid() else None
+
+    def show_details(self, index, _prev=None):
+        media = self._media_at(index)
+        self.tracks.setRowCount(0)
+        self.subs_btn.setEnabled(bool(media and rules.tracks(media, "subtitle")))
+        self.listen_btn.setEnabled(bool(media and rules.tracks(media, "audio")))
+        if not media:
+            self.detail.setHtml("<p style='color:#9aa0aa'>Sélectionnez un fichier pour voir ses problèmes et ses pistes.</p>")
+            return
+        e = report.escape
+
+        def listing(issues, action, text):
+            groups = {}
+            for rid, label, d in issues:
+                groups.setdefault((rid, label), []).append(e(d))
+            return "".join(f"<li><b>{e(label)}</b> &nbsp;<a style='color:#5b9dd9' href='{action}:{rid}'>{text}</a>"
+                           f"<br>{'<br>'.join(details)}</li>" for (rid, label), details in groups.items())
+        items = listing(self.issues.get(media["path"], []), "ignore", "Ignorer")
+        hidden = listing(self.hidden.get(media["path"], []), "restore", "Ne plus ignorer")
+        self.detail.setHtml(f"<b>{e(media['name'])}</b>"
+                            f"<div style='color:#9aa0aa'>{media['size'] / 1073741824:.2f} Go · "
+                            f"{media['duration'] / 60:.0f} min</div>"
+                            + (f"<ul>{items}</ul>" if items else "<p>Aucun problème.</p>")
+                            + (f"<div style='color:#9aa0aa'><p>Ignorés sur ce fichier :</p><ul>{hidden}</ul></div>"
+                               if hidden else "")
+                            + self.arr_html(media))
+        self.tracks.setRowCount(len(media["tracks"]))
+        for r, t in enumerate(media["tracks"]):
+            extra = (f"{t['width']}×{t['height']}" if t["type"] == "video"
+                     else f"{t['channels']} canaux" if t["type"] == "audio" else "")
+            values = (rules.KIND_LABEL[t["type"]], t["n"], rules.norm_lang(t["lang"]) or "—",
+                      t["title"], t["codec"], rules.flags_text(t), extra)
+            for c, v in enumerate(values):
+                self.tracks.setItem(r, c, QTableWidgetItem(str(v)))
+            self.tracks.item(r, 2).setToolTip(languages.name(t["lang"]) or "Langue non définie ou inconnue")
+        self.tracks.resizeColumnsToContents()
+
+    def open_track(self, row, kind=None):
+        """Ouvre la piste de cette ligne ; kind : à défaut, la première piste de ce type."""
+        media = self._media_at(self.table.currentIndex())
+        if not media:
+            return
+        track = media["tracks"][row] if 0 <= row < len(media["tracks"]) else None
+        if kind and (not track or track["type"] != kind):
+            track = next(iter(rules.tracks(media, kind)), None)
+        if track and track["type"] == "subtitle":
+            show_subtitles(self, media, track["n"])
+        elif track and track["type"] == "audio":
+            listen(self, media, track["n"])
+
+    def context_menu(self, pos):
+        media = self._media_at(self.table.indexAt(pos))
+        if not media:
+            return
+        menu = QMenu(self)
+        if not self.thread:
+            menu.addAction("Corriger…", self.fix_selection)
+        self.fill_ignore_menu(menu.addMenu("Ignorer"))
+        menu.addAction("Afficher dans l'Explorateur", lambda: self.reveal(media))
+        menu.addAction("Copier le chemin", lambda: QApplication.clipboard().setText(media["path"]))
+        menu.exec(self.table.viewport().mapToGlobal(pos))
+
+    # --- Problèmes ignorés ---
+    def fill_ignore_menu(self, menu):
+        """Critères à ignorer, puis à rétablir, pour les fichiers sélectionnés."""
+        paths = [m["path"] for m in self.selected_medias()]
+        for source, on, title in ((self.issues, True, "Ignorer"), (self.hidden, False, "Ne plus ignorer")):
+            found = {}
+            for p in paths:
+                for rid, label in {i[:2] for i in source.get(p, [])}:
+                    found.setdefault((rid, label), []).append(p)
+            if not found:
+                continue
+            menu.addSection(title)
+            for (rid, label), ps in sorted(found.items(), key=lambda x: x[0][1]):
+                text = label.replace("&", "&&") + (f" ({len(ps)} fichiers)" if len(ps) > 1 else "")
+                menu.addAction(text, lambda ps=ps, r=rid, on=on: self.set_ignored(ps, [r], on))
+            if len(found) > 1:
+                menu.addAction("Tous ces problèmes", lambda rids=[r for r, _ in found], ps=paths, on=on, src=source:
+                               self.set_ignored(ps, rids, on, src))
+
+    def set_ignored(self, paths, rids, on, source=None):
+        """source : ne toucher, pour chaque fichier, qu'aux critères réellement présents."""
+        row = self.table.currentIndex().row()
+        for p in paths:
+            self.ignored.set(p, {i[0] for i in source[p]} & set(rids) if source else rids, on)
+        for p in paths:
+            if p in self.medias:
+                self.evaluate(self.medias[p])
+        try:
+            self.ignored.save()
+        except OSError as e:
+            QMessageBox.critical(self, "Enregistrement impossible", f"{e.strerror or e}\n{self.ignored.path}")
+        self.refresh()
+        if not self.table.currentIndex().isValid() and self.proxy.rowCount():   # ligne partie : passer à la suivante
+            self.table.setCurrentIndex(self.proxy.index(min(max(row, 0), self.proxy.rowCount() - 1), 0))
+
+    def detail_link(self, url):
+        media = self._media_at(self.table.currentIndex())
+        if media:
+            self.set_ignored([media["path"]], [url.path()], url.scheme() == "ignore")
+
+    def reveal(self, media):
+        if not media:
+            return
+        if sys.platform == "win32":
+            subprocess.Popen(f'explorer /select,"{media["path"]}"')
+        else:
+            subprocess.Popen(["xdg-open", media["folder"]])
+
+    # --- Bibliothèque et scan ---
+    def current_root(self):
+        text = self.path.text().strip().strip('"')
+        return normalize(text) if text else ""
+
+    def load_library(self, force=False):
+        """Affiche ce qui est déjà connu pour ce dossier, sans rien relire."""
+        if self.thread:
+            return
+        scope = (self.current_root(), self.recursive.isChecked())
+        if scope == self.loaded_scope and not force:
+            return
+        if not force:
+            self.last_scan = None
+            self.changes_btn.hide()
+        self.loaded_scope = scope
+        medias = []
+        if scope[0]:
+            lib = Library(self.db_path)
+            medias = lib.load(*scope)
+            lib.close()
+        for m in medias:
+            self.arr.attach(m)
+        self.medias = {m["path"]: m for m in medias}
+        self.save_config()
+        self.reevaluate()
+
+    def browse(self):
+        folder = QFileDialog.getExistingDirectory(self, "Dossier à analyser", self.path.text())
+        if folder:
+            self.path.setText(os.path.normpath(folder))
+            self.load_library()
+
+    def dragEnterEvent(self, event):
+        if event.mimeData().hasUrls() and not self.thread:
+            event.acceptProposedAction()
+
+    def dropEvent(self, event):
+        local = event.mimeData().urls()[0].toLocalFile()
+        if local:
+            self.path.setText(os.path.normpath(local))
+            self.load_library()
+
+    def toggle_scan(self):
+        if self.thread:
+            self.thread.requestInterruption()
+            self.scan_btn.setEnabled(False)
+            self.status.setText("Arrêt en cours…")
+            return
+        root = self.current_root()
+        if not root or not os.path.exists(root):
+            QMessageBox.warning(self, "Chemin introuvable", f"Ce chemin n'existe pas ou n'est pas accessible :\n{root or '(vide)'}")
+            return
+        ffprobe = find_tool("ffprobe")
+        if not ffprobe:
+            QMessageBox.critical(self, "ffprobe introuvable", "Installez FFmpeg et ajoutez-le au PATH.")
+            return
+        self.load_library()
+        self.changes_btn.hide()
+        self._set_scanning(True)
+        self.status.setText("Recherche des fichiers…")
+        self.thread = ScanThread(root, self.recursive.isChecked(), self.reread.isChecked(),
+                                 ffprobe, find_tool("mkvmerge"), self.db_path, self)
+        self.thread.batch.connect(self.on_batch)
+        self.thread.done.connect(self.on_done)
+        self.thread.start()
+
+    def _set_scanning(self, on):
+        self.scan_btn.setText("Arrêter" if on else "Scanner")
+        self.scan_btn.setEnabled(True)
+        for w in (self.path, self.recursive, self.reread, self.arr_btn):
+            w.setEnabled(not on)
+        self.progress.setVisible(on)
+        self.progress.setRange(0, 0)
+        self.update_fix_button()
+
+    def on_batch(self, medias, done, total):
+        for m in medias:
+            self.arr.attach(m)
+            self.medias[m["path"]] = m
+            self.evaluate(m)
+        self.progress.setRange(0, max(total, 1))
+        self.progress.setValue(done)
+        if self.scan_btn.isEnabled():
+            self.status.setText(f"Analyse : {done} / {total}")
+        if medias and not self.table_timer.isActive():
+            self.table_timer.start(1000)
+
+    def on_done(self, result):
+        self.thread.wait()
+        self.thread.deleteLater()
+        self.thread = None
+        self._set_scanning(False)
+        self.last_scan = result
+        self.changes_btn.setVisible(bool(result["removed"] or result["errors"]))
+        self.load_library(force=True)
+        if result["fatal"]:
+            QMessageBox.critical(self, "Erreur pendant le scan", result["fatal"])
+        elif not result["stopped"]:
+            self.start_sync()
+
+    def show_changes(self):
+        s = self.last_scan
+        d = QDialog(self, windowTitle="Dernier scan")
+        d.resize(820, 460)
+        text = QTextBrowser()
+        lines = []
+        if s["removed"]:
+            lines += [f"SUPPRIMÉS OU DÉPLACÉS ({len(s['removed'])})", *s["removed"], ""]
+        if s["errors"]:
+            lines += [f"INACCESSIBLES ({len(s['errors'])})", *(f"{p} : {e}" for p, e in s["errors"].items())]
+        text.setPlainText("\n".join(lines))
+        QVBoxLayout(d).addWidget(text)
+        d.exec()
+
+    # --- Radarr / Sonarr ---
+    def open_arr(self):
+        d = ArrDialog(self, self.config["arr"], self.arr)
+        if d.exec():
+            self.config["arr"] = d.instances()
+            ids = {i["id"] for i in self.config["arr"]}
+            self.arr.data = {k: v for k, v in self.arr.data.items() if k in ids}
+            self.save_config()
+            if ids:
+                self.start_sync()
+            else:
+                self.arr.save()
+                self.arr.configure([])
+                self.load_library(force=True)
+        d.deleteLater()
+
+    def start_sync(self):
+        if self.thread or not self.config["arr"]:
+            return
+        self.thread = SyncThread(self.config["arr"], self.arr.data, self)
+        self._set_scanning(True)
+        self.status.setText("Synchronisation Radarr / Sonarr…")
+        self.thread.progress.connect(lambda t: self.scan_btn.isEnabled() and self.status.setText(t))
+        self.thread.done.connect(self.on_sync_done)
+        self.thread.start()
+
+    def on_sync_done(self, data, errors, stopped):
+        self.thread.wait()
+        self.thread.deleteLater()
+        self.thread = None
+        self._set_scanning(False)
+        self.arr.data.update(data)
+        self.arr.save()
+        self.arr.configure(self.config["arr"])
+        self.load_library(force=True)
+        notes = list(errors)
+        for i, ctx in self.arr.contexts.items():
+            unused = [k for k in ctx.data["naming"] if k not in ctx.by_naming
+                      and any(f["naming"] == k for f in ctx.data["files"])]
+            if i in data and unused:
+                notes.append(f"{ctx.name} : le format de nommage ({', '.join(unused)}) ne contient pas "
+                             "{Custom Formats}, les noms ne peuvent pas être vérifiés.")
+        linked = sum(bool(m["arr"] and m["arr"]["file"]) for m in self.medias.values())
+        text = "Synchronisation interrompue" if stopped else "Synchronisation terminée"
+        self.status.setText(f"{self.status.text()}   |   {text} : {linked} fichier(s) reconnu(s)")
+        if notes:
+            box = QMessageBox(QMessageBox.Warning, "Radarr / Sonarr", "\n".join(notes), QMessageBox.Ok, self)
+            box.setTextFormat(Qt.PlainText)
+            box.open()
+
+    def arr_html(self, media):
+        """Release d'origine et explication des écarts, pour le panneau de détails."""
+        link, e = media.get("arr"), report.escape
+        if not link or not link["file"]:
+            return ""
+        ctx, f = link["ctx"], link["file"]
+        if not f["release"]:
+            return f"<p><b>{e(ctx.name)}</b> : release d'origine inconnue.</p>"
+        out = f"<p><b>{e(ctx.name)}</b>, release ({e(f['source'])}) :<br>{e(f['release'])}</p>"
+        c, profile = arr.comparison(media), ctx.profile(f)
+        if profile:
+            out += f"<p>Profil de qualité : {e(profile['name'])}</p>"
+        if c:
+            out += f"<p>Custom formats attendus dans le nom : {e(', '.join(c['expected']) or 'aucun')}</p>"
+            for name in c["missing"] + c["extra"]:
+                kind = "manquant" if name in c["missing"] else "en trop"
+                lines = "<br>".join(e(x) for x in ctx.explain(name, f["release"]))
+                score = f", score {profile['scores'][name]:+d}" if profile else ""
+                out += f"<p><b>{e(name)}</b> ({kind}{score})<br><span style='color:#9aa0aa'>{lines}</span></p>"
+            if c["ignored"]:
+                out += f"<p>Écarts ignorés, non appliqués par ce profil : {e(', '.join(c['ignored']))}</p>"
+        return out
+
+    # --- Corrections ---
+    def selected_medias(self):
+        return [self._media_at(i) for i in self.table.selectionModel().selectedRows()]
+
+    def update_fix_button(self):
+        n = len(self.table.selectionModel().selectedRows())
+        self.fix_btn.setText(f"Corriger ({n})…" if n > 1 else "Corriger…")
+        self.fix_btn.setEnabled(n > 0 and not self.thread)
+        self.ignore_btn.setEnabled(any(self.issues.get(m["path"]) or self.hidden.get(m["path"])
+                                       for m in self.selected_medias()))
+
+    def fix_selection(self):
+        medias = self.selected_medias()
+        if self.thread or not medias:
+            return
+        tools = {k: find_tool(k) for k in ("ffprobe", "mkvmerge", "mkvpropedit")}
+        if not tools["ffprobe"]:
+            QMessageBox.critical(self, "ffprobe introuvable", "Installez FFmpeg et ajoutez-le au PATH.")
+            return
+        mkv_ok = bool(tools["mkvmerge"] and tools["mkvpropedit"])
+        if len(medias) == 1:
+            dialog = EditDialog(self, medias[0], self.issues.get(medias[0]["path"], []), mkv_ok)
+        else:
+            texts = self.config["rules"]["builtin"]["name_contains"]["params"]["texts"]
+            dialog = BatchFixDialog(self, medias, texts, mkv_ok)
+        if dialog.exec():
+            self.start_fix(dialog.jobs(), tools, dialog.keep_backup(), dialog.skip_hardlinks())
+
+    def start_fix(self, jobs, tools, keep_backup, skip_hardlinks):
+        if not jobs:
+            return
+        self.last_fix, self.fix_started = None, time.monotonic()
+        self.thread = fixer.FixThread(jobs, tools, keep_backup, skip_hardlinks, self.db_path,
+                                      str(self.dir / "corrections.jsonl"), self,
+                                      _FixDialog.network_copy)
+        self.save_config()
+        self._set_scanning(True)
+        self.thread.progress.connect(self.on_fix_progress)
+        self.thread.done.connect(self.on_fix_done)
+        self.thread.start()
+
+    def on_fix_progress(self, i, total, name, step, overall):
+        self.progress.setRange(0, 1000)
+        self.progress.setValue(int(overall * 1000))
+        if self.scan_btn.isEnabled():
+            parts = [f"Correction {i + 1} / {total}" + (f" ({step})" if step else ""), f"{overall:.0%}",
+                     remaining(time.monotonic() - self.fix_started, overall), name]
+            self.status.setText(" · ".join(x for x in parts if x))
+
+    def on_fix_done(self, result):
+        self.thread.wait()
+        self.thread.deleteLater()
+        self.thread = None
+        self._set_scanning(False)
+        if result["renamed"]:
+            for old, new in result["renamed"]:
+                self.arr.renamed(self.medias[old], new)
+                self.ignored.renamed(old, new)
+            self.ignored.save()
+            self.arr.save()
+            self.arr.configure(self.config["arr"])
+        self.load_library(force=True)
+        self.last_fix = result
+        self.status.setText(f"{result['ok']} fichier(s) corrigé(s), {len(result['skipped'])} ignoré(s), "
+                            f"{len(result['errors'])} en erreur"
+                            + (f", {result['unlinked']} hardlink(s) rompu(s)" if result["unlinked"] else ""))
+        problems = result["errors"] + result["skipped"]
+        if result["fatal"] or problems:
+            box = QMessageBox(QMessageBox.Warning, "Corrections",
+                              result["fatal"] or self.status.text(), QMessageBox.Ok, self)
+            box.setInformativeText("\n".join(f"{os.path.basename(p)} : {e}" for p, e in problems[:5]))
+            if len(problems) > 5:
+                box.setDetailedText("\n".join(f"{p} : {e}" for p, e in problems))
+            box.open()
+
+    # --- Divers ---
+    def export(self, kind):
+        default = str(Path.home() / f"medias-non-conformes.{kind}")
+        path, _ = QFileDialog.getSaveFileName(self, "Exporter le rapport", default, f"*.{kind}")
+        if not path:
+            return
+        rows = [self.model.rows[self.proxy.mapToSource(self.proxy.index(i, 0)).row()]
+                for i in range(self.proxy.rowCount())]
+        rows = [r for r in rows if r[1]]
+        try:
+            if kind == "csv":
+                report.export_csv(path, rows)
+            else:
+                report.export_html(path, rows, self.current_root(), len(self.medias))
+        except OSError as e:
+            QMessageBox.critical(self, "Export impossible", f"{e.strerror or e}\n{path}")
+            return
+        self.status.setText(f"Rapport enregistré : {path}")
+
+    def save_config(self):
+        self.config.update(root=self.path.text().strip(), recursive=self.recursive.isChecked(),
+                           network_copy=_FixDialog.network_copy)
+        tmp = self.config_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(self.config, ensure_ascii=False, indent=2), "utf-8")
+        tmp.replace(self.config_path)
+
+    def closeEvent(self, event):
+        if self.thread:
+            self.thread.requestInterruption()
+            self.thread.wait()
+        self.save_config()
+        super().closeEvent(event)
+
+
+def make_app():
+    app = QApplication.instance() or QApplication(sys.argv)
+    app.setStyle("Fusion")
+    pal = QPalette()
+    for role, color in ((QPalette.Window, "#1b1d22"), (QPalette.WindowText, "#e4e6ea"),
+                        (QPalette.Base, "#15171b"), (QPalette.AlternateBase, "#191b20"),
+                        (QPalette.Text, "#e4e6ea"), (QPalette.Button, "#2b2f37"),
+                        (QPalette.ButtonText, "#e4e6ea"), (QPalette.Highlight, "#2f5f8c"),
+                        (QPalette.HighlightedText, "#ffffff"), (QPalette.PlaceholderText, "#7d838d"),
+                        (QPalette.ToolTipBase, "#2b2f37"), (QPalette.ToolTipText, "#e4e6ea")):
+        pal.setColor(role, QColor(color))
+    app.setPalette(pal)
+    app.setStyleSheet(STYLE)
+    return app
+
+
+def main():
+    app = make_app()
+    win = MainWindow()
+    win.show()
+    sys.exit(app.exec())
