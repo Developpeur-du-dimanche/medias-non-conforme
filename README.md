@@ -1,0 +1,96 @@
+# Médias non conformes
+
+Analyse un dossier de vidéos et signale les fichiers qui enfreignent les critères choisis.
+
+## Lancement
+
+Double-cliquer sur `Lancer.bat` (installe les dépendances la première fois).
+
+Requis : Python 3.10+, `ffprobe` (FFmpeg) dans le PATH. MKVToolNix est facultatif : il permet de
+distinguer les langues régionales des MKV (fr-FR / fr-CA).
+
+## Exécutable
+
+`Compiler.bat` crée `dist\MediaNonConforme.exe`, utilisable sans Python. FFmpeg (et MKVToolNix pour les corrections)
+restent à installer sur le PC. À relancer après chaque modification du code.
+
+## Fonctionnement
+
+- Les médias sont enregistrés dans `%LOCALAPPDATA%\MediaNonConforme\medias.sqlite` et réaffichés à l'ouverture.
+- Un nouveau scan ne lit que les fichiers nouveaux ou modifiés (taille ou date) et retire ceux qui ont disparu.
+  « Tout relire » force la lecture complète.
+- Changer un critère recalcule les résultats immédiatement, sans scan.
+- L'export (HTML ou CSV) contient les problèmes affichés, filtres compris.
+
+## Ignorer un problème
+
+Lien **Ignorer** à côté du problème dans le panneau de détails, ou bouton **Ignorer** (aussi au clic droit) pour
+plusieurs fichiers à la fois.
+
+- L'affichage **Problèmes ignorés** liste les fichiers concernés ; le filtre de critère voisin permet de n'en garder
+  qu'un. **Ne plus ignorer** rétablit le problème.
+- C'est le critère entier qui est ignoré sur ce fichier, y compris si le détail change ensuite.
+- Le choix est lié au chemin du fichier. Il suit un renommage fait dans ce logiciel, pas un renommage fait ailleurs
+  (par Radarr, par exemple).
+- La correction par lot ne tient pas compte des problèmes ignorés : elle suit les options cochées et l'aperçu.
+- Enregistré dans `%LOCALAPPDATA%\MediaNonConforme\ignores.json`.
+
+## Langues
+
+Les champs de langue proposent les langues par code ou par nom (« fran » → `fr`, `fr-FR`, `fr-CA`…).
+Un code inexistant, ou l'effacement d'une langue, est refusé dans les corrections. Le critère
+« Langue inconnue » signale les codes invalides déjà présents dans les fichiers.
+
+## Écouter une piste audio
+
+Double-cliquer sur une piste audio (ou **Écouter l'audio…**, aussi présent dans la correction). La lecture commence
+à 10 % du film ; changer de piste garde la position. Le son multicanal est converti en stéréo.
+
+## Lire les sous-titres
+
+Double-cliquer sur une piste de sous-titres (ou **Voir les sous-titres…**, aussi présent dans la correction).
+Deux pistes peuvent être comparées côte à côte. Formats texte (SRT, ASS, mov_text…) et images PGS ;
+VobSub et DVB ne sont pas affichables.
+
+## Radarr / Sonarr
+
+**Radarr / Sonarr…** : ajouter une ou plusieurs connexions (adresse + clé API ; Sonarr 4 minimum). La synchronisation
+se fait à l'enregistrement puis après chaque scan, en lecture seule.
+
+- La release est celle de l'historique (prise liée au dernier import du fichier), sinon le nom d'origine (`sceneName`).
+- Ses custom formats sont calculés par Radarr/Sonarr. Seuls ceux cochés « Include Custom Format when Renaming » et
+  retenus par le jeton `{Custom Formats}` du format de nommage sont attendus dans le nom.
+- Le profil de qualité du film ou de la série est pris en compte : un custom format à score 0 dans ce profil est
+  ignoré, présent ou absent du nom (Radarr écrit tous les formats détectés, quel que soit le profil).
+  Un score négatif compte comme appliqué.
+- La colonne « Tags » affiche les tags du film ou de la série. Le bouton **Tags** filtre : au moins un des tags
+  inclus (✓), et aucun des tags exclus (✕).
+- Les fichiers sont associés par nom puis par dossiers parents : les chemins Docker/NAS peuvent différer.
+- La clé API est enregistrée en clair dans `%LOCALAPPDATA%\MediaNonConforme\config.json`.
+
+## Corriger
+
+Sélectionner un ou plusieurs fichiers puis **Corriger…**. Rien n'est écrit avant validation de l'aperçu.
+
+- Un fichier : nom, langue, titre et flags de chaque piste, suppression de pistes.
+- **Ajouter un sous-titre…** (un seul fichier) : intègre des SRT, ASS, SSA, VTT ou SUP externes au MKV.
+  Langue et flags sont déduits du nom (`Film.fr.forced.srt`), l'encodage est détecté, le fichier source est conservé.
+- Plusieurs fichiers : nettoyage du nom, langue des pistes sans langue, VFF/VFQ, flags, piste par défaut.
+- Le renommage marche pour tous les formats (les `.srt`, `.nfo`… du même nom suivent).
+  Les pistes ne sont modifiables que pour les MKV, avec MKVToolNix.
+- Seul l'ajout ou la suppression de pistes réécrit le fichier ; l'original est gardé en `.bak` par défaut.
+- Fichier lié (hardlink) : toute modification de piste se fait sur une copie qui remplace le fichier de la
+  médiathèque. Le lien est rompu, l'autre fichier (torrent) reste intact. Une case permet de les ignorer.
+- Partage réseau (Samba…) : les hardlinks y sont souvent invisibles. Par défaut, toute modification de piste passe
+  donc par une copie. Décocher la case si les fichiers ne sont pas liés : la modification est alors immédiate.
+- Historique : `%LOCALAPPDATA%\MediaNonConforme\corrections.jsonl`.
+
+Extensions analysées : voir `MEDIA_EXTS` dans `medianc/probe.py`.
+
+## Ajouter un critère intégré
+
+Écrire une fonction `(media, params) -> liste de détails` et l'ajouter à `BUILTIN` dans `medianc/rules.py`.
+
+## Tests
+
+    .venv\Scripts\python -m unittest discover tests
