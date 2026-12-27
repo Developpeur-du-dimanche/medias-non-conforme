@@ -37,10 +37,14 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         raise ArrError(f"Le serveur redirige vers {newurl} : indiquez l'adresse complète (ex. …/radarr)")
 
 
+def base_url(url):
+    url = url.strip().rstrip("/")
+    return url if re.match(r"https?://", url, re.I) else "http://" + url
+
+
 class Client:
     def __init__(self, url, key, timeout=120):
-        url = url.strip().rstrip("/")
-        self.url = url if re.match(r"https?://", url, re.I) else "http://" + url
+        self.url = base_url(url)
         self.key, self.timeout = key.strip(), timeout
         self.opener = urllib.request.build_opener(_NoRedirect)
 
@@ -128,7 +132,7 @@ def sync(client, previous=None, progress=lambda text: None, stopped=lambda: Fals
         quality = _quality(f)
         files.append({
             "id": f["id"], "owner": f.get(owner), "path": f.get("path", ""), "title": item.get("title", ""), "naming": kind,
-            "quality": quality,
+            "quality": quality, "slug": str(item.get("titleSlug") or ""),
             "profile": str(item.get("qualityProfileId", "")),
             "tags": sorted(labels[t] for t in item.get("tags") or [] if t in labels),
             "scene": f.get("sceneName") or "",
@@ -252,8 +256,8 @@ def _written_forms(name):
 class Context:
     """Une instance synchronisée, prête pour les comparaisons."""
 
-    def __init__(self, name, data):
-        self.name, self.data = name, data
+    def __init__(self, name, data, url=""):
+        self.name, self.data, self.url = name, data, url
         self.formats = {f["name"]: f for f in data["formats"]}
         self.by_naming = {}
         for kind, fmt in data["naming"].items():
@@ -384,7 +388,7 @@ class ArrStore:
             data = self.data.get(i["id"])
             if not data:
                 continue
-            ctx = self.contexts[i["id"]] = Context(i["name"] or data["app"], data)
+            ctx = self.contexts[i["id"]] = Context(i["name"] or data["app"], data, base_url(i["url"]))
             for f in data["files"]:
                 parts = re.split(r"[\\/]+", f["path"].lower())
                 self.index.setdefault(parts[-1], []).append((parts, ctx, f))
@@ -433,6 +437,16 @@ def torrent_url(media):
     """Fiche, sur le tracker, du torrent d'où vient le fichier ; "" si elle est inconnue."""
     f = (media.get("arr") or {}).get("file")
     return f.get("url", "") if f else ""  # absent des synchronisations antérieures aux liens
+
+
+def page_url(media):
+    """Fiche du film ou de la série dans Radarr/Sonarr ; "" si elle est inconnue."""
+    link = media.get("arr") or {}
+    slug = link["file"].get("slug") if link.get("file") else ""  # absent des synchronisations antérieures aux liens
+    if not slug:
+        return ""
+    kind = "movie" if link["ctx"].data["app"] == "Radarr" else "series"
+    return f"{link['ctx'].url}/{kind}/{urllib.parse.quote(slug)}"
 
 
 def comparison(media):

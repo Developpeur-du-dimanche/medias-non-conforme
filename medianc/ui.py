@@ -718,11 +718,15 @@ class MainWindow(QMainWindow):
         self.fill_ignore_menu(menu.addMenu("Ignorer"))
         menu.addAction("Afficher dans l'Explorateur", lambda: self.reveal(media))
         menu.addAction("Copier le chemin", lambda: QApplication.clipboard().setText(media["path"]))
-        url = arr.torrent_url(media)
-        if url:
+        page, torrent = arr.page_url(media), arr.torrent_url(media)
+        if page or torrent:
             menu.addSeparator()
-            menu.addAction("Ouvrir la fiche du torrent", lambda: QDesktopServices.openUrl(QUrl(url)))
-            menu.addAction("Copier le lien du torrent", lambda: QApplication.clipboard().setText(url))
+        if page:
+            app = media["arr"]["ctx"].data["app"]
+            menu.addAction(f"Ouvrir la fiche {app}", lambda: QDesktopServices.openUrl(QUrl(page)))
+        if torrent:
+            menu.addAction("Ouvrir la fiche du torrent", lambda: QDesktopServices.openUrl(QUrl(torrent)))
+            menu.addAction("Copier le lien du torrent", lambda: QApplication.clipboard().setText(torrent))
         menu.exec(self.table.viewport().mapToGlobal(pos))
 
     # --- Problèmes ignorés ---
@@ -762,8 +766,9 @@ class MainWindow(QMainWindow):
 
     def detail_link(self, url):
         media = self._media_at(self.table.currentIndex())
-        if media and url.scheme() == "torrent":
-            QDesktopServices.openUrl(QUrl(arr.torrent_url(media)))
+        pages = {"torrent": arr.torrent_url, "arr": arr.page_url}
+        if media and url.scheme() in pages:
+            QDesktopServices.openUrl(QUrl(pages[url.scheme()](media)))
         elif media:
             self.set_ignored([media["path"]], [url.path()], url.scheme() == "ignore")
 
@@ -946,12 +951,17 @@ class MainWindow(QMainWindow):
         if not link or not link["file"]:
             return ""
         ctx, f = link["ctx"], link["file"]
+        # Les adresses ne sont pas dans les liens : Qt n'y décode pas les « &amp; »
+        links = []
+        if arr.page_url(media):
+            links.append(("arr", f"Voir la fiche {ctx.data['app']}"))
+        if arr.torrent_url(media):
+            links.append(("torrent", f"Voir la fiche sur {f['indexer']}" if f["indexer"] else "Voir la fiche du torrent"))
+        pages = " · ".join(f"<a style='color:#5b9dd9' href='{k}:'>{e(text)}</a>" for k, text in links)
+        pages = f"<p>{pages}</p>" if pages else ""
         if not f["release"]:
-            return f"<p><b>{e(ctx.name)}</b> : release d'origine inconnue.</p>"
-        out = f"<p><b>{e(ctx.name)}</b>, release ({e(f['source'])}) :<br>{e(f['release'])}</p>"
-        if arr.torrent_url(media):  # l'adresse n'est pas dans le lien : Qt n'y décode pas les « &amp; »
-            text = f"Voir la fiche sur {f['indexer']}" if f["indexer"] else "Voir la fiche du torrent"
-            out += f"<p><a style='color:#5b9dd9' href='torrent:'>{e(text)}</a></p>"
+            return f"<p><b>{e(ctx.name)}</b> : release d'origine inconnue.</p>{pages}"
+        out = f"<p><b>{e(ctx.name)}</b>, release ({e(f['source'])}) :<br>{e(f['release'])}</p>{pages}"
         c, profile = arr.comparison(media), ctx.profile(f)
         if profile:
             out += f"<p>Profil de qualité : {e(profile['name'])}</p>"

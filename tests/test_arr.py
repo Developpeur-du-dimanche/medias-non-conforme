@@ -43,7 +43,7 @@ def quality(name):
 
 
 def movie(i, title, file, scene="", tags=(), prof=1, **extra):
-    return {"id": i, "title": title, "tags": list(tags), "qualityProfileId": prof, "movieFile": {
+    return {"id": i, "title": title, "titleSlug": str(1000 + i), "tags": list(tags), "qualityProfileId": prof, "movieFile": {
         "id": 100 + i, "path": f"/movies/{title}/{file}", "sceneName": scene, **extra}}
 
 
@@ -98,7 +98,7 @@ SONARR = {
     "customformat": FORMATS,
     "config/naming": {"standardEpisodeFormat": "{Series Title} - S{season:00}E{episode:00} {Custom Formats:-HDR10} {Release Group}",
                       "dailyEpisodeFormat": "{Series Title}", "animeEpisodeFormat": "{Series Title}"},
-    "series": [{"id": 7, "title": "VFQ Story", "tags": [1], "qualityProfileId": 3, "seriesType": "standard", "statistics": {"episodeFileCount": 1}},
+    "series": [{"id": 7, "title": "VFQ Story", "titleSlug": "vfq-story", "tags": [1], "qualityProfileId": 3, "seriesType": "standard", "statistics": {"episodeFileCount": 1}},
                {"id": 8, "title": "Vide", "statistics": {"episodeFileCount": 0}}],
     "episodefile": [{"id": 107, "seriesId": 7, "path": "/tv/VFQ Story/Season 1/VFQ Story - S01E01 WEB+DL GRP.mkv"}],
     "grabbed": [event("grabbed", 7, "VFQ.Story.S01.VFF.HDR10.WEB-DL", "p", "2024-01-01T00:00:00Z", ["VFF", "HDR10", "WEB/DL"])],
@@ -214,6 +214,12 @@ class Arr(unittest.TestCase):
         self.assertEqual({k: v for k, v in urls.items() if v},      # ni la prise jamais importée, ni file://
                          {"Ecart": page, "Refait": "https://tracker.test/8"})
         self.assertIn("Voir la fiche du torrent", win.arr_html(next(m for p, m in win.medias.items() if "Refait" in p)))
+        pages = {Path(p).name.split(" (")[0].split(" - ")[0]: arr.page_url(m) for p, m in win.medias.items()}
+        self.assertEqual((pages["Ecart"], pages["VFQ Story"], pages["Seul.mkv"]),
+                         (self.r_url + "/movie/1002", self.s_url + "/series/vfq-story", ""))
+        unknown = win.arr_html(next(m for p, m in win.medias.items() if "Inconnu" in p))    # sans release non plus
+        self.assertIn("Voir la fiche Radarr", unknown)
+        self.assertNotIn("torrent:", unknown)
         row = next(i for i in range(win.proxy.rowCount()) if "Ecart" in win.proxy.index(i, 0).data())
         win.table.selectRow(row)
         self.assertIn("Voir la fiche sur Tracker <1>", win.detail.toPlainText())
@@ -223,6 +229,7 @@ class Arr(unittest.TestCase):
             links += [r.format.anchorHref() for r in block.textFormats() if r.format.isAnchor()]
             block = block.next()
         self.assertIn("torrent:", links)
+        self.assertIn("arr:", links)
 
         def menu(prefix):
             i = next(i for i in range(win.proxy.rowCount()) if prefix in win.proxy.index(i, 0).data())
@@ -241,7 +248,10 @@ class Arr(unittest.TestCase):
         with mock.patch("medianc.ui.QDesktopServices.openUrl") as opened:
             win.detail_link(QUrl("torrent:"))
             menu("Ecart")["Ouvrir la fiche du torrent"].trigger()
-        self.assertEqual([c.args[0].toString() for c in opened.call_args_list], [page] * 2)
+            win.detail_link(QUrl("arr:"))
+            menu("Ecart")["Ouvrir la fiche Radarr"].trigger()
+            menu("VFQ Story")["Ouvrir la fiche Sonarr"].trigger()
+        self.assertEqual([c.args[0].toString() for c in opened.call_args_list], [page] * 2 + [pages["Ecart"]] * 2 + [pages["VFQ Story"]])
         with mock.patch("medianc.ui.QApplication.clipboard") as clipboard:
             menu("Ecart")["Copier le lien du torrent"].trigger()
         clipboard().setText.assert_called_once_with(page)
