@@ -1,0 +1,321 @@
+"""Radarr / Sonarr : faux serveurs locaux reproduisant l'API v3."""
+import json
+import os
+import threading
+import time
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+
+from PySide6.QtCore import Qt
+from test_app import TMP, make
+from medianc import arr
+from medianc.arrdialog import ArrDialog
+from medianc.fixdialogs import EditDialog
+from medianc.ui import MainWindow, make_app
+from test_fix import TOOLS
+
+
+def cf(name, pattern, include=True, kind="ReleaseTitleSpecification", negate=False):
+    return {"id": 1, "name": name, "includeCustomFormatWhenRenaming": include, "specifications": [
+        {"name": name, "implementation": kind, "negate": negate, "required": False,
+         "fields": [{"name": "value", "value": pattern}]}]}
+
+
+FORMATS = [cf("VFF", r"\b(VFF|TRUEFRENCH)\b"), cf("VFQ", r"\bVFQ\b"), cf("HDR10", r"(?<=\.)HDR10?\b"),
+           cf("Rejet", "CAM", include=False), cf("WEB/DL", r"WEB[-.]DL")]
+
+
+def named(*names):
+    return [{"id": 1, "name": n} for n in names]
+
+
+def profile(i, name, **scores):
+    return {"id": i, "name": name, "formatItems": [
+        {"format": n, "name": f["name"], "score": scores.get(f["name"].replace("/", ""), 0)} for n, f in enumerate(FORMATS)]}
+
+
+def movie(i, title, file, scene="", tags=(), quality=1, **extra):
+    return {"id": i, "title": title, "tags": list(tags), "qualityProfileId": quality, "movieFile": {
+        "id": 100 + i, "path": f"/movies/{title}/{file}", "sceneName": scene, **extra}}
+
+
+def event(kind, i, title, download, date, formats=(), file_id=None):
+    return {"movieId": i, "seriesId": i, "eventType": kind, "sourceTitle": title, "downloadId": download, "date": date,
+            "customFormats": named(*formats), "data": {"fileId": str(file_id)} if file_id else {}}
+
+
+RADARR = {
+    "system/status": {"appName": "Radarr", "version": "5.1"},
+    "tag": [{"id": 1, "label": "4k"}, {"id": 2, "label": "enfants"}],
+    "customformat": FORMATS,
+    "config/naming": {"renameMovies": True, "standardMovieFormat": "{Movie CleanTitle} ({Release Year}) {[Custom Formats]}"},
+    "qualityprofile": [profile(1, "Tout", VFF=100, VFQ=-50, HDR10=10, WEBDL=5), profile(2, "Léger", VFF=100)],
+    "movie": [
+        movie(6, "Leger", "Leger (2020) [VFF WEB+DL].mkv", quality=2),
+        movie(7, "Lourd", "Lourd (2020) [VFF WEB+DL].mkv"),
+        movie(1, "Bon", "Bon (2020) [VFF HDR10].mkv"),
+        movie(2, "Ecart", "Ecart (2020) [VFQ].mkv", "Ecart.2020.vieux", tags=[2, 1, 99]),
+        movie(3, "Scene", "Scene (2020) [WEB+DL].mkv", "Scene.2020.VFF.WEB-DL"),
+        movie(4, "Inconnu", "Inconnu (2020) [VFF].mkv"),
+        {"id": 5, "title": "Sans fichier"}],
+    "grabbed": [
+        event("grabbed", 2, "Ecart.2021.JAMAIS.IMPORTE", "zz", "2024-05-01T00:00:00Z", ["VFQ"]),
+        event("grabbed", 2, "Ecart.2020.VFF.HDR10-GRP", "AB", "2024-03-01T00:00:00Z", ["VFF", "HDR10", "Rejet"]),
+        event("grabbed", 1, "Bon.2020.TRUEFRENCH.HDR10", "cd", "2024-02-01T00:00:00Z", ["VFF", "HDR10"]),
+        event("grabbed", 6, "Leger.2020.VFF.HDR10", "l6", "2024-01-01T00:00:00Z", ["VFF", "HDR10"]),
+        event("grabbed", 7, "Lourd.2020.VFF.HDR10", "l7", "2024-01-01T00:00:00Z", ["VFF", "HDR10"]),
+        event("grabbed", 2, "Ecart.2020.VFQ", "ef", "2024-01-01T00:00:00Z", ["VFQ"])],
+    "downloadFolderImported": [
+        event("downloadFolderImported", 2, "x", "ab", "2024-03-02T00:00:00Z", file_id=102),
+        event("downloadFolderImported", 1, "x", "CD", "2024-02-02T00:00:00Z", file_id=101),
+        event("downloadFolderImported", 6, "x", "l6", "2024-01-02T00:00:00Z", file_id=106),
+        event("downloadFolderImported", 7, "x", "l7", "2024-01-02T00:00:00Z", file_id=107),
+        event("downloadFolderImported", 2, "x", "ef", "2024-01-02T00:00:00Z", file_id=99)],
+}
+SONARR = {
+    "system/status": {"appName": "Sonarr", "version": "4.0"},
+    "tag": [{"id": 1, "label": "anime"}],
+    "qualityprofile": [profile(3, "Séries", VFF=1, HDR10=1, WEBDL=1)],
+    "customformat": FORMATS,
+    "config/naming": {"standardEpisodeFormat": "{Series Title} - S{season:00}E{episode:00} {Custom Formats:-HDR10} {Release Group}",
+                      "dailyEpisodeFormat": "{Series Title}", "animeEpisodeFormat": "{Series Title}"},
+    "series": [{"id": 7, "title": "VFQ Story", "tags": [1], "qualityProfileId": 3, "seriesType": "standard", "statistics": {"episodeFileCount": 1}},
+               {"id": 8, "title": "Vide", "statistics": {"episodeFileCount": 0}}],
+    "episodefile": [{"id": 107, "seriesId": 7, "path": "/tv/VFQ Story/Season 1/VFQ Story - S01E01 WEB+DL GRP.mkv"}],
+    "grabbed": [event("grabbed", 7, "VFQ.Story.S01.VFF.HDR10.WEB-DL", "p", "2024-01-01T00:00:00Z", ["VFF", "HDR10", "WEB/DL"])],
+    "downloadFolderImported": [event("downloadFolderImported", 7, "x", "p", "2024-01-02T00:00:00Z", file_id=107)],
+}
+
+
+class Fake(BaseHTTPRequestHandler):
+    def do_GET(self):
+        url, api = urlparse(self.path), self.server.api
+        self.server.calls.append(url.path)
+        q = parse_qs(url.query)
+        name = url.path.removeprefix("/api/v3/")
+        code, body = 200, api.get(name)
+        if name == "history":
+            rows = api[{"1": "grabbed", "3": "downloadFolderImported"}[q["eventType"][0]]]
+            size, page = int(q["pageSize"][0]), int(q["page"][0])
+            body = {"totalRecords": len(rows), "records": rows[(page - 1) * size:page * size]}
+        elif name == "parse":
+            body = {"title": q["title"][0], "customFormats": named("VFF", "WEB/DL")}
+        if self.headers.get("X-Api-Key") != "cle":
+            code, body = 401, {}
+        elif body is None:
+            code, body = 404, {}
+        data = json.dumps(body).encode()
+        self.send_response(code)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def log_message(self, *_):
+        pass
+
+
+def serve(api):
+    s = ThreadingHTTPServer(("127.0.0.1", 0), Fake)
+    s.api, s.calls = api, []
+    threading.Thread(target=s.serve_forever, daemon=True).start()
+    return s, f"http://127.0.0.1:{s.server_port}"
+
+
+class Arr(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = make_app()
+        cls.radarr, cls.r_url = serve(RADARR)
+        cls.sonarr, cls.s_url = serve(SONARR)
+
+    @classmethod
+    def tearDownClass(cls):
+        for s in (cls.radarr, cls.sonarr):
+            s.shutdown()
+            s.server_close()
+
+    def test_naming(self):
+        self.assertIsNone(arr.parse_naming("{Movie Title} {Quality Full}"))
+        self.assertEqual(arr.parse_naming("{Movie Title} {[Custom Formats]}{-Release Group}"), ("[", [("not", ())]))
+        self.assertEqual(arr.parse_naming("{Movie Title} [{Custom.Formats:-A,B C}]"), ("[", [("not", ("A", "B C"))]))
+        self.assertEqual(arr.parse_naming("{Custom Formats:A,B}")[1], [("only", ("A", "B"))])
+
+    def compare(self, fmt, filename, formats, include, **extra):
+        ctx = arr.Context("R", {"app": "Radarr", "naming": {"movie": fmt}, "formats": [
+            {"name": n, "include": True, "specs": []} for n in include]})
+        c = ctx.compare(filename, {"naming": "movie", "release": "r", "title": "Film", "other": [],
+                                   "formats": formats, **extra})
+        return c["missing"], c["extra"]
+
+    def test_compare(self):
+        b, p = "{Movie Title} {[Custom Formats]}", "{Movie Title} {Custom Formats} {Quality}"
+        names = ["VFF", "FR", "HDR", "HDR DV", "DV", "HDR10", "A: B"]
+        for fmt, file, expected, result, extra in (
+            (b, "Film [VFF HDR].mkv", ["VFF", "HDR"], ([], []), {}),
+            (b, "Film [VFF][1080p].mkv", ["VFF", "HDR"], (["HDR"], []), {}),
+            (b, "Film [HDR DV].mkv", ["HDR", "DV"], ([], []), {}),
+            (b, "Film [HDR DV].mkv", ["HDR DV"], ([], []), {}),
+            (b, "Film [FR VFF].mkv", ["VFF"], ([], ["FR"]), {}),
+            (b, "Film [].mkv", ["VFF"], (["VFF"], []), {}),
+            (b, "Film [HDR10].mkv", [], ([], []), {"other": ["HDR10"]}),   # vient de MediaInfo
+            (b, "Film [HDR10].mkv", [], ([], ["HDR10"]), {}),
+            (b, "Film [VFF Ancien].mkv", ["VFF"], ([], []), {}),
+            (b, "Film [A - B].mkv", ["A: B"], ([], []), {}),
+            (p, "Film VFF 1080p.mkv", ["VFF"], ([], []), {}),
+            (p, "Film VFF.HDR 1080p.mkv", ["VFF"], ([], ["HDR"]), {}),
+            (p, "FR Story 1080p.mkv", ["VFF"], (["VFF"], []), {"title": "FR Story"}),
+        ):
+            self.assertEqual(self.compare(fmt, file, expected, names, **extra), result, (fmt, file, expected))
+
+    def test_profiles(self):
+        ctx = arr.Context("R", {"app": "Radarr", "naming": {"movie": "{Movie Title} {[Custom Formats]}"},
+                                "formats": [{"name": n, "include": True, "specs": []} for n in ("VFF", "VFQ", "HDR")],
+                                "profiles": {"1": {"name": "A", "scores": {"VFF": 10, "VFQ": -5}},
+                                             "2": {"name": "B", "scores": {"HDR": 1}}, "3": {"name": "C", "scores": {}}}})
+        for number, result in (("1", (["VFF"], ["VFF"], ["VFQ"], ["HDR"])), ("2", (["HDR"], ["HDR"], [], ["VFF", "VFQ"])),
+                               ("3", ([], [], [], ["HDR", "VFF", "VFQ"])),
+                               ("9", (["VFF", "HDR"], ["VFF", "HDR"], ["VFQ"], []))):   # profil inconnu : tout compte
+            c = ctx.compare("Film [VFQ].mkv", {"naming": "movie", "release": "r", "title": "Film", "other": [],
+                                               "formats": ["VFF", "HDR"], "profile": number})
+            self.assertEqual((c["expected"], c["missing"], c["extra"], c["ignored"]), result, number)
+
+    def test_errors(self):
+        for url, key, text in ((self.r_url, "faux", "Clé API"), ("http://127.0.0.1:9", "cle", "Connexion impossible"),
+                               ("pas une adresse", "cle", "")):
+            with self.assertRaises(arr.ArrError) as e:
+                arr.Client(url, key, 5).status()
+            self.assertIn(text, str(e.exception))
+            self.assertNotIn("faux", str(e.exception))
+
+    def test_end_to_end(self):
+        root = Path(TMP.name, "arr")
+        for f in ("Leger/Leger (2020) [VFF WEB+DL].mkv", "Lourd/Lourd (2020) [VFF WEB+DL].mkv",
+                  "Bon/Bon (2020) [VFF HDR10].mkv", "Ecart/Ecart (2020) [VFQ].mkv", "Scene/Scene (2020) [WEB+DL].mkv",
+                  "Inconnu/Inconnu (2020) [VFF].mkv", "VFQ Story/Season 1/VFQ Story - S01E01 WEB+DL GRP.mkv", "Seul/Seul.mkv"):
+            make(root / f, [("fre", "default", "")])
+        win = MainWindow()
+        d = ArrDialog(win, [], win.arr)
+        for i, (name, url) in enumerate((("Films", self.r_url), ("Séries", self.s_url))):
+            if i:
+                d._add()
+            d.rows[i]["name"].setText(name)
+            d.rows[i]["url"].setText(url)
+            d.rows[i]["key"].setText("cle")
+        d._test(d.rows[0])
+        d.tests[0].wait()
+        self.app.processEvents()
+        self.assertIn("Radarr 5.1 : 5", d.rows[0]["status"].text())
+        win.config["arr"] = d.instances()
+        win.config["rules"]["builtin"]["arr_untracked"]["enabled"] = True
+        win.config["rules"]["builtin"]["arr_no_release"]["enabled"] = True
+        win.path.setText(str(root))
+        win.toggle_scan()                                  # la synchronisation suit le scan
+
+        def wait():
+            end = time.time() + 60
+            while win.thread and time.time() < end:
+                self.app.processEvents()
+                time.sleep(0.01)
+            self.assertIsNone(win.thread)
+        wait()
+
+        def found(prefix):
+            return [(i[0], i[2]) for p, iss in win.issues.items() if Path(p).name.startswith(prefix) for i in iss]
+        self.assertEqual(found("Bon"), [])
+        self.assertEqual(found("Leger"), [])                # même nom, même release : seul le profil change
+        self.assertEqual(found("Lourd"), [
+            ("custom_formats", "Manquant dans le nom : HDR10 (release : Lourd.2020.VFF.HDR10)"),
+            ("custom_formats", "En trop dans le nom : WEB/DL (release : Lourd.2020.VFF.HDR10)")])
+        light = win.arr_html(next(m for p, m in win.medias.items() if "Leger" in p))
+        self.assertIn("Profil de qualité : Léger", light)
+        self.assertIn("non appliqués par ce profil : HDR10, WEB/DL", light)
+        self.assertEqual(found("Ecart"), [
+            ("custom_formats", "Manquant dans le nom : VFF, HDR10 (release : Ecart.2020.VFF.HDR10-GRP)"),
+            ("custom_formats", "En trop dans le nom : VFQ (release : Ecart.2020.VFF.HDR10-GRP)")])
+        self.assertEqual(found("Scene"), [("custom_formats", "Manquant dans le nom : VFF (release : Scene.2020.VFF.WEB-DL)")])
+        self.assertEqual([i[0] for i in found("Inconnu")], ["arr_no_release"])
+        self.assertEqual([i[0] for i in found("Seul")], ["arr_untracked"])
+        self.assertEqual(found("VFQ Story"), [
+            ("custom_formats", "Manquant dans le nom : VFF (release : VFQ.Story.S01.VFF.HDR10.WEB-DL)")])
+        path = next(p for p in win.medias if "Ecart" in p)
+        shown = {win.proxy.index(r, 0).data(): win.proxy.index(r, win.model.TAGS).data()
+                 for r in range(win.proxy.rowCount())}
+        self.assertEqual(shown["Ecart (2020) [VFQ].mkv"], "4k, enfants")
+        self.assertEqual(shown["VFQ Story - S01E01 WEB+DL GRP.mkv"], "anime")
+        self.assertEqual((shown["Scene (2020) [WEB+DL].mkv"], shown["Seul.mkv"]), ("", ""))
+        self.assertFalse(win.table.isColumnHidden(win.model.TAGS))
+        def click(tag, times=1):
+            items = {win.tag_filter.list.item(i).data(Qt.UserRole): win.tag_filter.list.item(i)
+                     for i in range(win.tag_filter.list.count())}
+            for _ in range(times):
+                win.tag_filter.list.itemClicked.emit(items[tag])
+            return {win.proxy.index(r, 0).data().split(" (")[0].split(" - ")[0] for r in range(win.proxy.rowCount())}
+        everything = {"Ecart", "Inconnu", "Lourd", "Scene", "Seul.mkv", "VFQ Story"}
+        self.assertFalse(win.tag_filter.isHidden())
+        self.assertEqual(click("4k"), {"Ecart"})                       # inclure
+        self.assertEqual(click("anime"), {"Ecart", "VFQ Story"})       # l'un ou l'autre
+        self.assertEqual(click("enfants", 2), {"VFQ Story"})           # l'exclusion l'emporte
+        self.assertEqual(win.tag_filter.text(), "Tags : +4k, +anime, −enfants")
+        if os.environ.get("SHOT_ARR"):
+            win.show()
+            win.tag_filter.menu().popup(win.tag_filter.mapToGlobal(win.tag_filter.rect().bottomLeft()))
+            self.app.processEvents()
+            win.grab().save(os.environ["SHOT_ARR"].replace(".png", "-bar.png"))
+            win.tag_filter.menu().grab().save(os.environ["SHOT_ARR"].replace(".png", "-tags.png"))
+            win.tag_filter.menu().close()
+        win.reevaluate()                                               # le filtre survit au recalcul
+        self.assertEqual(win.proxy.rowCount(), 1)
+        win.tag_filter.clear()
+        self.assertEqual(click("4k", 2), everything - {"Ecart"})       # exclure
+        self.assertEqual(click("4k"), everything)                      # neutre
+        self.assertEqual(click(""), {"Inconnu", "Lourd", "Scene", "Seul.mkv"})  # sans tag
+        win.tag_filter.set_tags(["autre"])
+        win.tag_filter.set_tags([])
+        self.assertEqual(win.tag_filter.state, {})                     # tag disparu : filtre oublié
+        win.reevaluate()
+        html = win.arr_html(win.medias[path])
+        self.assertIn("✓ HDR10 : (?&lt;=\\.)HDR10?\\b", html)
+        self.assertIn("✗ VFQ", html)
+        self.assertIn("(en trop, score -50)", html)
+        if os.environ.get("SHOT_ARR"):
+            win.show()
+            win.table.selectRow(next(i for i in range(win.proxy.rowCount()) if "Ecart" in win.proxy.index(i, 0).data()))
+            self.app.processEvents()
+            win.grab().save(os.environ["SHOT_ARR"])
+            d2 = ArrDialog(win, win.config["arr"], win.arr)
+            d2.show()
+            d2.findChild(type(d2.layout().itemAt(0).widget())).setCurrentIndex(1)
+            self.app.processEvents()
+            d2.grab().save(os.environ["SHOT_ARR"].replace(".png", "-cf.png"))
+            d2.close()
+
+        # Renommer ici garde le lien avec Radarr et règle l'écart.
+        e = EditDialog(win, win.medias[path], win.issues[path], True)
+        e.name.setText("Ecart (2020) [VFF HDR10]")
+        win.start_fix(e.jobs(), TOOLS, True, True)
+        wait()
+        self.assertEqual(win.last_fix["ok"], 1)
+        self.assertEqual(found("Ecart"), [])
+
+        # Resynchronisation : /parse n'est pas rappelé tant que les custom formats sont identiques.
+        self.radarr.calls.clear()
+        win.start_sync()
+        wait()
+        self.assertNotIn("/api/v3/parse", self.radarr.calls)
+        again = MainWindow()                               # tout est conservé, serveur non sollicité
+        self.assertEqual({p: i for p, i in again.issues.items() if "Scene" in p},
+                         {p: i for p, i in win.issues.items() if "Scene" in p})
+        # Serveur en panne : les données précédentes restent.
+        win.config["arr"][0]["key"] = "faux"
+        win.start_sync()
+        wait()
+        self.assertTrue(found("Scene"))
+        for w in self.app.topLevelWidgets():
+            if w.metaObject().className() == "QMessageBox":
+                w.close()
+
+
+if __name__ == "__main__":
+    unittest.main()
