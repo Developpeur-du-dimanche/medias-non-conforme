@@ -37,10 +37,14 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         raise ArrError(f"Le serveur redirige vers {newurl} : indiquez l'adresse complète (ex. …/radarr)")
 
 
+def base_url(url):
+    url = url.strip().rstrip("/")
+    return url if re.match(r"https?://", url, re.I) else "http://" + url
+
+
 class Client:
     def __init__(self, url, key, timeout=120):
-        url = url.strip().rstrip("/")
-        self.url = url if re.match(r"https?://", url, re.I) else "http://" + url
+        self.url = base_url(url)
         self.key, self.timeout = key.strip(), timeout
         self.opener = urllib.request.build_opener(_NoRedirect)
 
@@ -75,6 +79,14 @@ def _names(resource):
 
 def _quality(resource):
     return ((resource.get("quality") or {}).get("quality") or {}).get("name")
+
+
+def _origin(grab):
+    """Ce que la prise apprend du fichier : release, custom formats, fiche sur le tracker."""
+    data = {k.lower(): v for k, v in (grab.get("data") or {}).items()}
+    url = str(data.get("nzbinfourl") or "")  # nom d'API commun aux torrents et à Usenet
+    return {"release": grab["sourceTitle"], "formats": _names(grab), "indexer": str(data.get("indexer") or ""),
+            "url": url if re.match(r"https?://", url, re.I) else ""}
 
 
 def _formats(raw):
@@ -120,7 +132,7 @@ def sync(client, previous=None, progress=lambda text: None, stopped=lambda: Fals
         quality = _quality(f)
         files.append({
             "id": f["id"], "owner": f.get(owner), "path": f.get("path", ""), "title": item.get("title", ""), "naming": kind,
-            "quality": quality,
+            "quality": quality, "slug": str(item.get("titleSlug") or ""),
             "profile": str(item.get("qualityProfileId", "")),
             "tags": sorted(labels[t] for t in item.get("tags") or [] if t in labels),
             "scene": f.get("sceneName") or "",
@@ -181,7 +193,7 @@ def sync(client, previous=None, progress=lambda text: None, stopped=lambda: Fals
         scene, owner_id, quality = f.pop("scene"), f.pop("owner"), f.pop("quality")
         grab = grab_of(imports.get(str(f.pop("id"))), owner_id)
         if grab:
-            f.update(release=grab["sourceTitle"], source="historique", formats=_names(grab))
+            f.update(_origin(grab), source="historique")
         elif scene:
             if scene not in cache:
                 progress(f"{app} : releases sans historique, fichier {i} / {len(files)}")
@@ -194,8 +206,7 @@ def sync(client, previous=None, progress=lambda text: None, stopped=lambda: Fals
             done = latest.get(owner_id) if movies else None
             grab = grab_of(done, owner_id) if done and quality and _quality(done) == quality else None
             if grab:
-                f.update(release=grab["sourceTitle"], source="probable : fichier réenregistré depuis l'import",
-                         formats=_names(grab), guess=True)
+                f.update(_origin(grab), source="probable : fichier réenregistré depuis l'import", guess=True)
             else:
                 f.update(release="", source="", formats=[])
     formats = {"movie": naming.get("standardMovieFormat")} if movies else {
@@ -245,8 +256,8 @@ def _written_forms(name):
 class Context:
     """Une instance synchronisée, prête pour les comparaisons."""
 
-    def __init__(self, name, data):
-        self.name, self.data = name, data
+    def __init__(self, name, data, url=""):
+        self.name, self.data, self.url = name, data, url
         self.formats = {f["name"]: f for f in data["formats"]}
         self.by_naming = {}
         for kind, fmt in data["naming"].items():
@@ -377,7 +388,7 @@ class ArrStore:
             data = self.data.get(i["id"])
             if not data:
                 continue
-            ctx = self.contexts[i["id"]] = Context(i["name"] or data["app"], data)
+            ctx = self.contexts[i["id"]] = Context(i["name"] or data["app"], data, base_url(i["url"]))
             for f in data["files"]:
                 parts = re.split(r"[\\/]+", f["path"].lower())
                 self.index.setdefault(parts[-1], []).append((parts, ctx, f))
@@ -420,6 +431,22 @@ def tags(media):
     """Tags du film ou de la série dans Radarr/Sonarr."""
     f = (media.get("arr") or {}).get("file")
     return f.get("tags", []) if f else []  # absent des synchronisations antérieures aux tags
+
+
+def torrent_url(media):
+    """Fiche, sur le tracker, du torrent d'où vient le fichier ; "" si elle est inconnue."""
+    f = (media.get("arr") or {}).get("file")
+    return f.get("url", "") if f else ""  # absent des synchronisations antérieures aux liens
+
+
+def page_url(media):
+    """Fiche du film ou de la série dans Radarr/Sonarr ; "" si elle est inconnue."""
+    link = media.get("arr") or {}
+    slug = link["file"].get("slug") if link.get("file") else ""  # absent des synchronisations antérieures aux liens
+    if not slug:
+        return ""
+    kind = "movie" if link["ctx"].data["app"] == "Radarr" else "series"
+    return f"{link['ctx'].url}/{kind}/{urllib.parse.quote(slug)}"
 
 
 def comparison(media):
