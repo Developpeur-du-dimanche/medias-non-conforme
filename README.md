@@ -67,6 +67,9 @@ se fait à l'enregistrement puis après chaque scan, en lecture seule.
 - La release est celle de l'historique (prise liée au dernier import du fichier), sinon le nom d'origine (`sceneName`).
   Si Radarr a réenregistré le fichier depuis (renommage, conversion, déplacement), c'est celle du dernier import du
   film, à condition que la qualité soit la même ; elle est alors annoncée comme « probable ».
+- Le lien vers la fiche du torrent sur le tracker est dans le panneau de détails et le menu du clic droit. C'est celui
+  de la release d'où vient le fichier actuel, pas d'un téléchargement plus récent jamais importé. Il faut que cette
+  release soit dans l'historique et que le tracker ait fourni l'adresse.
 - Ses custom formats sont calculés par Radarr/Sonarr. Seuls ceux cochés « Include Custom Format when Renaming » et
   retenus par le jeton `{Custom Formats}` du format de nommage sont attendus dans le nom.
 - Le profil de qualité du film ou de la série est pris en compte : un custom format à score 0 dans ce profil est

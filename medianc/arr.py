@@ -77,6 +77,14 @@ def _quality(resource):
     return ((resource.get("quality") or {}).get("quality") or {}).get("name")
 
 
+def _origin(grab):
+    """Ce que la prise apprend du fichier : release, custom formats, fiche sur le tracker."""
+    data = {k.lower(): v for k, v in (grab.get("data") or {}).items()}
+    url = str(data.get("nzbinfourl") or "")  # nom d'API commun aux torrents et à Usenet
+    return {"release": grab["sourceTitle"], "formats": _names(grab), "indexer": str(data.get("indexer") or ""),
+            "url": url if re.match(r"https?://", url, re.I) else ""}
+
+
 def _formats(raw):
     out = []
     for f in raw:
@@ -181,7 +189,7 @@ def sync(client, previous=None, progress=lambda text: None, stopped=lambda: Fals
         scene, owner_id, quality = f.pop("scene"), f.pop("owner"), f.pop("quality")
         grab = grab_of(imports.get(str(f.pop("id"))), owner_id)
         if grab:
-            f.update(release=grab["sourceTitle"], source="historique", formats=_names(grab))
+            f.update(_origin(grab), source="historique")
         elif scene:
             if scene not in cache:
                 progress(f"{app} : releases sans historique, fichier {i} / {len(files)}")
@@ -194,8 +202,7 @@ def sync(client, previous=None, progress=lambda text: None, stopped=lambda: Fals
             done = latest.get(owner_id) if movies else None
             grab = grab_of(done, owner_id) if done and quality and _quality(done) == quality else None
             if grab:
-                f.update(release=grab["sourceTitle"], source="probable : fichier réenregistré depuis l'import",
-                         formats=_names(grab), guess=True)
+                f.update(_origin(grab), source="probable : fichier réenregistré depuis l'import", guess=True)
             else:
                 f.update(release="", source="", formats=[])
     formats = {"movie": naming.get("standardMovieFormat")} if movies else {
@@ -420,6 +427,12 @@ def tags(media):
     """Tags du film ou de la série dans Radarr/Sonarr."""
     f = (media.get("arr") or {}).get("file")
     return f.get("tags", []) if f else []  # absent des synchronisations antérieures aux tags
+
+
+def torrent_url(media):
+    """Fiche, sur le tracker, du torrent d'où vient le fichier ; "" si elle est inconnue."""
+    f = (media.get("arr") or {}).get("file")
+    return f.get("url", "") if f else ""  # absent des synchronisations antérieures aux liens
 
 
 def comparison(media):

@@ -6,9 +6,11 @@ import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest import mock
 from urllib.parse import parse_qs, urlparse
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QUrl
+from PySide6.QtWidgets import QMenu
 from test_app import TMP, make
 from medianc import arr
 from medianc.arrdialog import ArrDialog
@@ -45,9 +47,9 @@ def movie(i, title, file, scene="", tags=(), prof=1, **extra):
         "id": 100 + i, "path": f"/movies/{title}/{file}", "sceneName": scene, **extra}}
 
 
-def event(kind, i, title, download, date, formats=(), file_id=None):
+def event(kind, i, title, download, date, formats=(), file_id=None, **data):
     return {"movieId": i, "seriesId": i, "eventType": kind, "sourceTitle": title, "downloadId": download, "date": date,
-            "customFormats": named(*formats), "data": {"fileId": str(file_id)} if file_id else {}}
+            "customFormats": named(*formats), "data": {"fileId": str(file_id)} if file_id else data}
 
 
 RADARR = {
@@ -67,10 +69,14 @@ RADARR = {
         movie(4, "Inconnu", "Inconnu (2020) [VFF].mkv"),
         {"id": 5, "title": "Sans fichier"}],
     "grabbed": [
-        event("grabbed", 2, "Ecart.2021.JAMAIS.IMPORTE", "zz", "2024-05-01T00:00:00Z", ["VFQ"]),
-        event("grabbed", 2, "Ecart.2020.VFF.HDR10-GRP", "AB", "2024-03-01T00:00:00Z", ["VFF", "HDR10", "Rejet"]),
-        event("grabbed", 1, "Bon.2020.TRUEFRENCH.HDR10", "cd", "2024-02-01T00:00:00Z", ["VFF", "HDR10"]),
-        event("grabbed", 8, "Refait.2020.VFF.HDR10", "l8", "2024-01-01T00:00:00Z", ["VFF", "HDR10"]),
+        event("grabbed", 2, "Ecart.2021.JAMAIS.IMPORTE", "zz", "2024-05-01T00:00:00Z", ["VFQ"],
+              nzbInfoUrl="https://tracker.test/jamais"),
+        event("grabbed", 2, "Ecart.2020.VFF.HDR10-GRP", "AB", "2024-03-01T00:00:00Z", ["VFF", "HDR10", "Rejet"],
+              nzbInfoUrl="https://tracker.test/fiche?id=2&t='x'", indexer="Tracker <1>"),
+        event("grabbed", 1, "Bon.2020.TRUEFRENCH.HDR10", "cd", "2024-02-01T00:00:00Z", ["VFF", "HDR10"],
+              nzbInfoUrl="file:///C:/Windows/notepad.exe"),
+        event("grabbed", 8, "Refait.2020.VFF.HDR10", "l8", "2024-01-01T00:00:00Z", ["VFF", "HDR10"],
+              nzbInfoUrl="https://tracker.test/8"),
         event("grabbed", 9, "Autre.2020.VFF.HDR10", "l9", "2024-01-01T00:00:00Z", ["VFF", "HDR10"]),
         event("grabbed", 6, "Leger.2020.VFF.HDR10", "l6", "2024-01-01T00:00:00Z", ["VFF", "HDR10"]),
         event("grabbed", 7, "Lourd.2020.VFF.HDR10", "l7", "2024-01-01T00:00:00Z", ["VFF", "HDR10"]),
@@ -202,6 +208,44 @@ class Arr(unittest.TestCase):
             self.assertIn(text, str(e.exception))
             self.assertNotIn("faux", str(e.exception))
 
+    def torrent_links(self, win, path):
+        urls = {Path(p).name.split(" (")[0]: arr.torrent_url(m) for p, m in win.medias.items()}
+        page = "https://tracker.test/fiche?id=2&t='x'"
+        self.assertEqual({k: v for k, v in urls.items() if v},      # ni la prise jamais importée, ni file://
+                         {"Ecart": page, "Refait": "https://tracker.test/8"})
+        self.assertIn("Voir la fiche du torrent", win.arr_html(next(m for p, m in win.medias.items() if "Refait" in p)))
+        row = next(i for i in range(win.proxy.rowCount()) if "Ecart" in win.proxy.index(i, 0).data())
+        win.table.selectRow(row)
+        self.assertIn("Voir la fiche sur Tracker <1>", win.detail.toPlainText())
+        doc, links = win.detail.document(), []
+        block = doc.begin()
+        while block.isValid():
+            links += [r.format.anchorHref() for r in block.textFormats() if r.format.isAnchor()]
+            block = block.next()
+        self.assertIn("torrent:", links)
+
+        def menu(prefix):
+            i = next(i for i in range(win.proxy.rowCount()) if prefix in win.proxy.index(i, 0).data())
+            index = win.proxy.index(i, 0)
+            win.table.scrollTo(index)
+            actions = {}
+
+            class Menu(QMenu):
+                def exec(self, *_):    # sans l'afficher : il attendrait un clic
+                    actions.update({a.text(): a for a in self.actions()})
+            with mock.patch("medianc.ui.QMenu", Menu):
+                win.context_menu(win.table.visualRect(index).center())
+            return actions
+        self.assertIn("Copier le chemin", menu("Scene"))
+        self.assertNotIn("Ouvrir la fiche du torrent", menu("Scene"))
+        with mock.patch("medianc.ui.QDesktopServices.openUrl") as opened:
+            win.detail_link(QUrl("torrent:"))
+            menu("Ecart")["Ouvrir la fiche du torrent"].trigger()
+        self.assertEqual([c.args[0].toString() for c in opened.call_args_list], [page] * 2)
+        with mock.patch("medianc.ui.QApplication.clipboard") as clipboard:
+            menu("Ecart")["Copier le lien du torrent"].trigger()
+        clipboard().setText.assert_called_once_with(page)
+
     def test_end_to_end(self):
         root = Path(TMP.name, "arr")
         for f in ("Refait/Refait (2020) [VFF].mkv", "Autre/Autre (2020) [VFF].mkv", "Leger/Leger (2020) [VFF WEB+DL].mkv", "Lourd/Lourd (2020) [VFF WEB+DL].mkv",
@@ -306,6 +350,8 @@ class Arr(unittest.TestCase):
             self.app.processEvents()
             d2.grab().save(os.environ["SHOT_ARR"].replace(".png", "-cf.png"))
             d2.close()
+
+        self.torrent_links(win, path)
 
         # Renommer ici garde le lien avec Radarr et règle l'écart.
         e = EditDialog(win, win.medias[path], win.issues[path], True)
