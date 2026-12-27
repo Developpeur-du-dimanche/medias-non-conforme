@@ -23,6 +23,13 @@ def tracks(media, kind):
     return [t for t in media["tracks"] if t["type"] == kind]
 
 
+def audio_text(t):
+    """« 6 canaux · 640 kb/s », sans le débit s'il est inconnu."""
+    text = f"{t['channels']} canaux"
+    rate = round(t.get("bitrate", 0) / 1000)  # absent des fichiers lus avant l'ajout du débit
+    return f"{text} · {rate} kb/s" if rate else text
+
+
 def flags_text(t):
     return ", ".join(FLAGS[f] for f in t["flags"])
 
