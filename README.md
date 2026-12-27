@@ -14,6 +14,13 @@ distinguer les langues régionales des MKV (fr-FR / fr-CA).
 `Compiler.bat` crée `dist\MediaNonConforme.exe`, utilisable sans Python. FFmpeg (et MKVToolNix pour les corrections)
 restent à installer sur le PC. À relancer après chaque modification du code.
 
+Sur GitHub, les tests tournent à chaque push. Pousser un tag publie une version avec l'exécutable :
+
+```
+git tag v1.0.0
+git push origin v1.0.0
+```
+
 ## Fonctionnement
 
 - Les médias sont enregistrés dans `%LOCALAPPDATA%\MediaNonConforme\medias.sqlite` et réaffichés à l'ouverture.
