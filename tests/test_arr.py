@@ -135,6 +135,8 @@ class Arr(unittest.TestCase):
         for s in (cls.radarr, cls.sonarr):
             s.shutdown()
             s.server_close()
+        for name in ("config.json", "arr.json"):    # ne pas laisser ces connexions aux autres modules
+            Path(os.environ["MEDIANC_DATA"], name).unlink(missing_ok=True)
 
     def test_naming(self):
         self.assertIsNone(arr.parse_naming("{Movie Title} {Quality Full}"))
