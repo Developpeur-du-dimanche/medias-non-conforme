@@ -4,6 +4,7 @@ import os
 import threading
 import time
 import unittest
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
@@ -200,6 +201,12 @@ class Arr(unittest.TestCase):
                                                "formats": ["VFF", "HDR"], "profile": number})
             self.assertEqual((c["expected"], c["missing"], c["extra"], c["ignored"]), result, number)
 
+    def test_grab_date(self):
+        local = datetime(2026, 12, 23, 1, 7, 15, tzinfo=timezone.utc).astimezone().strftime("%d/%m/%Y %H:%M")
+        for text in ("2026-12-23T01:07:15Z", "2026-12-23T01:07:15.1234567Z"):
+            self.assertEqual(arr.grab_date({"grabbed": text}), local)
+        self.assertEqual((arr.grab_date({}), arr.grab_date({"grabbed": "?"})), ("", ""))
+
     def test_errors(self):
         for url, key, text in ((self.r_url, "faux", "Clé API"), ("http://127.0.0.1:9", "cle", "Connexion impossible"),
                                ("pas une adresse", "cle", "")):
@@ -288,27 +295,30 @@ class Arr(unittest.TestCase):
             self.assertIsNone(win.thread)
         wait()
 
+        def on(date):
+            return ", téléchargée le " + arr.grab_date({"grabbed": date}) + ")"
+
         def found(prefix):
             return [(i[0], i[2]) for p, iss in win.issues.items() if Path(p).name.startswith(prefix) for i in iss]
         self.assertEqual(found("Bon"), [])
         self.assertEqual(found("Leger"), [])                # même nom, même release : seul le profil change
         self.assertEqual(found("Lourd"), [
-            ("custom_formats", "Manquant dans le nom : HDR10 (release : Lourd.2020.VFF.HDR10)"),
-            ("custom_formats", "En trop dans le nom : WEB/DL (release : Lourd.2020.VFF.HDR10)")])
+            ("custom_formats", "Manquant dans le nom : HDR10 (release : Lourd.2020.VFF.HDR10" + on("2024-01-01T00:00:00Z")),
+            ("custom_formats", "En trop dans le nom : WEB/DL (release : Lourd.2020.VFF.HDR10" + on("2024-01-01T00:00:00Z"))])
         self.assertEqual(found("Refait"), [
-            ("custom_formats", "Manquant dans le nom : HDR10 (release probable : Refait.2020.VFF.HDR10)")])
+            ("custom_formats", "Manquant dans le nom : HDR10 (release probable : Refait.2020.VFF.HDR10" + on("2024-01-01T00:00:00Z"))])
         self.assertEqual([i[0] for i in found("Autre")], ["arr_no_release"])     # autre qualité : autre fichier
         light = win.arr_html(next(m for p, m in win.medias.items() if "Leger" in p))
         self.assertIn("Profil de qualité : Léger", light)
         self.assertIn("non appliqués par ce profil : HDR10, WEB/DL", light)
         self.assertEqual(found("Ecart"), [
-            ("custom_formats", "Manquant dans le nom : VFF, HDR10 (release : Ecart.2020.VFF.HDR10-GRP)"),
-            ("custom_formats", "En trop dans le nom : VFQ (release : Ecart.2020.VFF.HDR10-GRP)")])
+            ("custom_formats", "Manquant dans le nom : VFF, HDR10 (release : Ecart.2020.VFF.HDR10-GRP" + on("2024-03-01T00:00:00Z")),
+            ("custom_formats", "En trop dans le nom : VFQ (release : Ecart.2020.VFF.HDR10-GRP" + on("2024-03-01T00:00:00Z"))])
         self.assertEqual(found("Scene"), [("custom_formats", "Manquant dans le nom : VFF (release : Scene.2020.VFF.WEB-DL)")])
         self.assertEqual([i[0] for i in found("Inconnu")], ["arr_no_release"])
         self.assertEqual([i[0] for i in found("Seul")], ["arr_untracked"])
         self.assertEqual(found("VFQ Story"), [
-            ("custom_formats", "Manquant dans le nom : VFF (release : VFQ.Story.S01.VFF.HDR10.WEB-DL)")])
+            ("custom_formats", "Manquant dans le nom : VFF (release : VFQ.Story.S01.VFF.HDR10.WEB-DL" + on("2024-01-01T00:00:00Z"))])
         path = next(p for p in win.medias if "Ecart" in p)
         shown = {win.proxy.index(r, 0).data(): win.proxy.index(r, win.model.TAGS).data()
                  for r in range(win.proxy.rowCount())}
@@ -349,6 +359,8 @@ class Arr(unittest.TestCase):
         self.assertIn("✓ HDR10 : (?&lt;=\\.)HDR10?\\b", html)
         self.assertIn("✗ VFQ", html)
         self.assertIn("(en trop, score -50)", html)
+        self.assertIn("Téléchargée le " + arr.grab_date({"grabbed": "2024-03-01T00:00:00Z"}), html)
+        self.assertNotIn("Téléchargée le", win.arr_html(next(m for p, m in win.medias.items() if "Scene" in p)))
         if os.environ.get("SHOT_ARR"):
             win.show()
             win.table.selectRow(next(i for i in range(win.proxy.rowCount()) if "Ecart" in win.proxy.index(i, 0).data()))

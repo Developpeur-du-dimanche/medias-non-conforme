@@ -11,7 +11,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
+from datetime import datetime, timezone
 from functools import lru_cache
 
 import regex
@@ -82,10 +82,11 @@ def _quality(resource):
 
 
 def _origin(grab):
-    """Ce que la prise apprend du fichier : release, custom formats, fiche sur le tracker."""
+    """Ce que la prise apprend du fichier : release, date, custom formats, fiche sur le tracker."""
     data = {k.lower(): v for k, v in (grab.get("data") or {}).items()}
     url = str(data.get("nzbinfourl") or "")  # nom d'API commun aux torrents et à Usenet
-    return {"release": grab["sourceTitle"], "formats": _names(grab), "indexer": str(data.get("indexer") or ""),
+    return {"release": grab["sourceTitle"], "grabbed": grab["date"], "formats": _names(grab),
+            "indexer": str(data.get("indexer") or ""),
             "url": url if re.match(r"https?://", url, re.I) else ""}
 
 
@@ -425,6 +426,16 @@ class ArrStore:
         tmp = self.path.with_suffix(".tmp")
         tmp.write_text(json.dumps(self.data, ensure_ascii=False), "utf-8")
         tmp.replace(self.path)
+
+
+def grab_date(f):
+    """Date et heure locales du téléchargement ; '' si inconnues (nom d'origine seul, synchronisation ancienne)."""
+    try:
+        # Python 3.10 ne lit pas le « Z » final ; les fractions de seconde sont inutiles ici.
+        utc = datetime.strptime(f.get("grabbed", "")[:19], "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc)
+        return utc.astimezone().strftime("%d/%m/%Y %H:%M")
+    except (ValueError, OSError):
+        return ""
 
 
 def tags(media):
