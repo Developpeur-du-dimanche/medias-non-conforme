@@ -2,7 +2,7 @@
 import re
 from dataclasses import dataclass, field
 
-from .arr import comparison, grab_date, unseen
+from .arr import comparison, dated, unseen
 from .languages import fold, is_known, norm_lang
 from .probe import FLAGS
 
@@ -173,9 +173,8 @@ def _custom_formats(m, p):
     ignored = {fold(x) for x in split_list(p["ignore"])}
     f = m["arr"]["file"]
     release = ("release probable : " if f.get("guess") else "release : ") + f["release"]
-    date = grab_date(f)
-    if date:
-        release += f", téléchargée le {date}"
+    if dated(f):
+        release += ", " + dated(f)
     out = []
     for key, text in (("missing", "Manquant dans le nom"), ("extra", "En trop dans le nom")):
         names = [n for n in c[key] if fold(n) not in ignored]

@@ -66,8 +66,9 @@ se fait à l'enregistrement puis après chaque scan ; elle ne fait que lire.
 
 - La release est celle de l'historique (prise liée au dernier import du fichier), sinon le nom d'origine (`sceneName`).
   Si Radarr a réenregistré le fichier depuis (renommage, conversion, déplacement), c'est celle du dernier import du
-  film, à condition que la qualité soit la même ; elle est alors annoncée comme « probable ».
-- La date affichée avec la release est celle où Radarr/Sonarr a lancé le téléchargement (heure du PC).
+  film dans la même qualité ; elle est alors annoncée comme « probable ».
+- La date affichée avec la release est celle où Radarr/Sonarr a lancé le téléchargement (heure du PC), ou celle de
+  l'import s'il a été fait à la main.
 - Le panneau de détails et le menu du clic droit ouvrent la fiche du film ou de la série dans Radarr/Sonarr.
 - Le lien vers la fiche du torrent sur le tracker est dans le panneau de détails et le menu du clic droit. C'est celui
   de la release d'où vient le fichier actuel, pas d'un téléchargement plus récent jamais importé. Il faut que cette

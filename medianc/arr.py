@@ -117,6 +117,19 @@ def _origin(grab):
             "url": url if re.match(r"https?://", url, re.I) else ""}
 
 
+# Un import fait à la main porte le nom du fichier : « Film (2007) » ne dit rien de la release.
+_RELEASE = re.compile(r"\b(\d{3,4}[pi]|web|web-?dl|web-?rip|blu-?ray|b[dr]-?rip|hd-?light|remux|dvd-?rip|hdtv)\b", re.I)
+
+
+def _from_import(done):
+    """Origine d'un fichier importé à la main, sans prise ; None si son nom n'est pas celui d'une release."""
+    if not done or not _RELEASE.search(re.sub(r"[._]", " ", done.get("sourceTitle") or "")):
+        return None
+    out = _origin(done)
+    out["imported"] = out.pop("grabbed")
+    return out
+
+
 def _formats(raw):
     out = []
     for f in raw:
@@ -199,11 +212,11 @@ def sync(client, previous=None, progress=lambda text: None, stopped=lambda: Fals
                 return
 
     imports = {}  # id du fichier -> import le plus récent
-    latest = {}   # film -> import le plus récent
+    by_owner = {} # film -> ses imports, du plus récent au plus ancien
     for h in history(3, "downloadFolderImported"):
         data = {k.lower(): v for k, v in (h.get("data") or {}).items()}
         imports.setdefault(str(data.get("fileid", "")), h)
-        latest.setdefault(h.get(owner), h)
+        by_owner.setdefault(h.get(owner), []).append(h)
     grabs = {}    # (téléchargement, film ou série) -> prises, de la plus récente à la plus ancienne
     for h in history(1, "grabbed"):
         if h.get("downloadId"):
@@ -220,7 +233,8 @@ def sync(client, previous=None, progress=lambda text: None, stopped=lambda: Fals
     used = {}
     for i, f in enumerate(files, 1):
         scene, owner_id, quality = f.pop("scene"), f["owner"], f.pop("quality")
-        grab = grab_of(imports.get(str(f.pop("id"))), owner_id)
+        done = imports.get(str(f.pop("id")))
+        grab = grab_of(done, owner_id)
         if grab:
             f.update(_origin(grab), source="historique")
         elif scene:
@@ -231,11 +245,16 @@ def sync(client, previous=None, progress=lambda text: None, stopped=lambda: Fals
             f.update(release=scene, source="nom d'origine", formats=cache[scene])
         else:
             # Radarr donne un nouvel identifiant au fichier s'il l'a cru disparu (renommage, conversion, déplacement).
+            # Son dernier import dans la même qualité est alors le plus plausible (une version 4K a pu passer depuis).
             # Une série a un import par épisode : le dernier n'y prouverait rien.
-            done = latest.get(owner_id) if movies else None
-            grab = grab_of(done, owner_id) if done and quality and _quality(done) == quality else None
-            if grab:
-                f.update(_origin(grab), source="probable : fichier réenregistré depuis l'import", guess=True)
+            manual, guess = _from_import(done), False
+            if not done and movies and quality:
+                done = next((h for h in by_owner.get(owner_id, []) if _quality(h) == quality), None)
+                grab, manual, guess = grab_of(done, owner_id), _from_import(done), True
+            if grab or manual:
+                f.update(_origin(grab) if grab else manual, source="import manuel" if not grab else "historique")
+                if guess:
+                    f.update(source="probable : fichier réenregistré depuis l'import", guess=True)
             else:
                 f.update(release="", source="", formats=[])
     formats = {"movie": naming.get("standardMovieFormat")} if movies else {
@@ -547,11 +566,20 @@ def unseen(media):
     return f"{link['ctx'].name} connaît ce fichier sous un autre nom : {name}"
 
 
-def grab_date(f):
+def dated(f):
+    """« téléchargée le … », « importée le … » (import manuel) ou ""."""
+    for key, text in (("grabbed", "téléchargée"), ("imported", "importée")):
+        date = grab_date(f, key)
+        if date:
+            return f"{text} le {date}"
+    return ""
+
+
+def grab_date(f, key="grabbed"):
     """Date et heure locales du téléchargement ; '' si inconnues (nom d'origine seul, synchronisation ancienne)."""
     try:
         # Python 3.10 ne lit pas le « Z » final ; les fractions de seconde sont inutiles ici.
-        utc = datetime.strptime(f.get("grabbed", "")[:19], "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc)
+        utc = datetime.strptime(f.get(key, "")[:19], "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc)
         return utc.astimezone().strftime("%d/%m/%Y %H:%M")
     except (ValueError, OSError):
         return ""

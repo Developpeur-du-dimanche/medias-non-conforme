@@ -1014,9 +1014,9 @@ class MainWindow(QMainWindow):
             return pages
         if not f["release"]:
             return f"<p><b>{e(ctx.name)}</b> : release d'origine inconnue.</p>{pages}"
-        date = arr.grab_date(f)
+        date = arr.dated(f)
         out = (f"<p><b>{e(ctx.name)}</b>, release ({e(f['source'])}) :<br>{e(f['release'])}"
-               + (f"<br>Téléchargée le {date}" if date else "") + f"</p>{pages}")
+               + (f"<br>{date.capitalize()}" if date else "") + f"</p>{pages}")
         c, profile = arr.comparison(media), ctx.profile(f)
         if profile:
             out += f"<p>Profil de qualité : {e(profile['name'])}</p>"

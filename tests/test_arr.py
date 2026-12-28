@@ -242,6 +242,31 @@ class Arr(unittest.TestCase):
             self.assertEqual(arr.grab_date({"grabbed": text}), local)
         self.assertEqual((arr.grab_date({}), arr.grab_date({"grabbed": "?"})), ("", ""))
 
+    def test_import_history(self):
+        """Release d'un fichier réenregistré : imports manuels, version 4K passée depuis."""
+        server, url = serve(RADARR)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        hd, uhd = quality("WEBDL-1080p"), quality("Bluray-2160p")
+        done = lambda i, title, download, day, q, file_id: {
+            **event("downloadFolderImported", i, title, download, f"2025-01-{day:02}T00:00:00Z", ["VFF"], file_id), **q}
+        server.api["movie"] = [movie(i, f"F{i}", f"F{i}.mkv", **hd) for i in range(1, 6)]
+        server.api["grabbed"] = [event("grabbed", 1, "F1.2160p-X", "a", "2025-01-08T00:00:00Z")]
+        server.api["downloadFolderImported"] = [
+            done(1, "F1.2160p-X", "a", 9, uhd, 1), done(1, "F1.1080p.WEB.H265-TyHD", None, 5, hd, 2),   # 4K depuis
+            done(1, "F1.720p.WEB-VIEUX", None, 1, hd, 3),
+            done(2, "F2.MULTI.1080p.WEB-Y", None, 5, hd, 102),                  # import manuel du fichier actuel
+            done(3, "F3 (2007)", None, 5, hd, 5), done(3, "F3.1080p.WEB-Z", None, 1, hd, 6),    # nom sans information
+            done(4, "F4.2160p-X", None, 5, uhd, 7),                             # jamais importé dans cette qualité
+            done(5, "F5 (2007)", None, 5, hd, 105)]
+        files = arr.sync(arr.Client(url, "cle"))["files"]
+        self.assertEqual([(f["release"], bool(f.get("guess")), f["formats"]) for f in files], [
+            ("F1.1080p.WEB.H265-TyHD", True, ["VFF"]), ("F2.MULTI.1080p.WEB-Y", False, ["VFF"]),
+            ("", False, []), ("", False, []), ("", False, [])])
+        self.assertEqual(files[1]["source"], "import manuel")
+        self.assertTrue(arr.dated(files[0]).startswith("importée le 05/01/2025"), arr.dated(files[0]))
+        self.assertEqual(arr.dated(files[2]), "")
+
     def test_folder_link(self):
         """Radarr en retard : film cru sans fichier, fichier renommé, doublon."""
         server, url = serve(RADARR)
