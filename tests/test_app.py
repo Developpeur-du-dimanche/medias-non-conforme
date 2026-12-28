@@ -59,6 +59,10 @@ class EndToEnd(unittest.TestCase):
         cls.scan()
 
     @classmethod
+    def tearDownClass(cls):
+        Path(os.environ["MEDIANC_DATA"], "config.json").unlink(missing_ok=True)   # filtres conservés : pas pour les autres modules
+
+    @classmethod
     def scan(cls):
         cls.win.toggle_scan()
         end = time.time() + 60

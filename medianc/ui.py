@@ -28,7 +28,7 @@ from .probe import find_tool
 from .scanner import ScanThread
 from .subviewer import show_subtitles
 from .tagdialog import TagDialog, TagThread
-from .tagfilter import TagFilter
+from .tagfilter import IN, OUT, TagFilter
 
 STYLE = """
 * { font-size: 13px; }
@@ -66,12 +66,19 @@ def data_dir():
 
 
 def load_config(path):
-    config = {"root": "", "recursive": True, "network_copy": True, "arr": [], "rules": rules.default_config()}
+    config = {"root": "", "recursive": True, "network_copy": True, "arr": [], "filters": {},
+              "rules": rules.default_config()}
     try:
         saved = json.loads(path.read_text("utf-8"))
         config["root"] = str(saved.get("root", ""))
         config["recursive"] = bool(saved.get("recursive", True))
         config["network_copy"] = bool(saved.get("network_copy", True))
+        filters = saved.get("filters", {})
+        config["filters"] = {
+            "view": str(filters.get("view", "")), "rule": str(filters.get("rule") or ""),
+            "search": str(filters.get("search", "")),
+            "tags": {str(t): s for t, s in filters.get("tags", {}).items() if s in (IN, OUT)},
+            "sort": int(filters.get("sort", 0)), "descending": bool(filters.get("descending", False))}
         config["arr"] = [{k: str(i[k]) for k in ("id", "name", "url", "key")} for i in saved.get("arr", [])]
         for rid, c in config["rules"]["builtin"].items():
             old = saved["rules"]["builtin"].get(rid)
@@ -371,6 +378,7 @@ class MainWindow(QMainWindow):
         self.loaded_scope = None
         self.active, self.thread, self.last_scan = [], None, None
         self._build()
+        self._restore_filters()
         self.eval_timer = QTimer(self, singleShot=True, interval=300)
         self.eval_timer.timeout.connect(self.reevaluate)
         self.table_timer = QTimer(self, singleShot=True, interval=1000)
@@ -545,6 +553,29 @@ class MainWindow(QMainWindow):
         foot.addWidget(self.changes_btn)
         foot.addWidget(self.progress, 1)
         root.addLayout(foot)
+
+    def _restore_filters(self):
+        """Filtres de la dernière fermeture ; reevaluate() écarte ensuite un critère ou un tag disparu."""
+        saved = self.config["filters"]
+        if not saved:
+            return
+        for w in (self.view_filter, self.rule_filter, self.search):
+            w.blockSignals(True)
+        self.view_filter.setCurrentIndex(max(0, self.view_filter.findData(saved["view"])))
+        if saved["rule"]:
+            self.rule_filter.addItem("", saved["rule"])     # libellé posé par reevaluate()
+        self.search.setText(saved["search"])
+        for w in (self.view_filter, self.rule_filter, self.search):
+            w.blockSignals(False)
+        self.tag_filter.state = dict(saved["tags"])
+        if 0 <= saved["sort"] < self.model.columnCount():
+            self.table.sortByColumn(saved["sort"], Qt.DescendingOrder if saved["descending"] else Qt.AscendingOrder)
+
+    def _filters(self):
+        header = self.table.horizontalHeader()
+        return {"view": self.view_filter.currentData(), "rule": self.rule_filter.currentData() or "",
+                "search": self.search.text(), "tags": dict(self.tag_filter.state),
+                "sort": header.sortIndicatorSection(), "descending": header.sortIndicatorOrder() == Qt.DescendingOrder}
 
     # --- Critères ---
     def _add_custom_row(self, rule, index=-1):
@@ -1128,7 +1159,7 @@ class MainWindow(QMainWindow):
 
     def save_config(self):
         self.config.update(root=self.path.text().strip(), recursive=self.recursive.isChecked(),
-                           network_copy=_FixDialog.network_copy)
+                           network_copy=_FixDialog.network_copy, filters=self._filters())
         tmp = self.config_path.with_suffix(".tmp")
         tmp.write_text(json.dumps(self.config, ensure_ascii=False, indent=2), "utf-8")
         tmp.replace(self.config_path)

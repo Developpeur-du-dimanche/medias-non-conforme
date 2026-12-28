@@ -27,6 +27,7 @@ git push origin v1.0.0
 - Un nouveau scan ne lit que les fichiers nouveaux ou modifiés (taille ou date) et retire ceux qui ont disparu.
   « Tout relire » force la lecture complète.
 - Changer un critère recalcule les résultats immédiatement, sans scan.
+- Les filtres (affichage, critère, tags, recherche) et le tri sont conservés d'une ouverture à l'autre.
 - L'export (HTML ou CSV) contient les problèmes affichés, filtres compris.
 
 ## Ignorer un problème

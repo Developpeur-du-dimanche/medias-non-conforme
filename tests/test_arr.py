@@ -381,6 +381,40 @@ class Arr(unittest.TestCase):
         self.radarr.api["movie"].append(gone)
         win.rule_filter.setCurrentIndex(0)
 
+    def saved_filters(self, win):
+        win.view_filter.setCurrentIndex(win.view_filter.findData("all"))
+        win.rule_filter.setCurrentIndex(win.rule_filter.findData("custom_formats"))
+        win.search.setText("2020")
+        win.tag_filter.state = {"4k": "in", "anime": "out", "disparu": "in"}
+        win.table.sortByColumn(2, Qt.DescendingOrder)
+        win.refresh()
+        shown = [m["name"] for m, _ in win.model.rows]
+        self.assertEqual(shown, ["Ecart (2020) [VFQ].mkv"])
+        win.close()
+        again = MainWindow()
+        again.close()                                                   # deux ouvertures de suite
+        again = MainWindow()
+        header = again.table.horizontalHeader()
+        self.assertEqual((again.view_filter.currentData(), again.rule_filter.currentData(), again.search.text(),
+                          again.tag_filter.state, header.sortIndicatorSection(), header.sortIndicatorOrder()),
+                         ("all", "custom_formats", "2020", {"4k": "in", "anime": "out"}, 2, Qt.DescendingOrder))
+        self.assertEqual(again.rule_filter.currentText(), win.rule_filter.currentText())
+        self.assertEqual(again.tag_filter.text(), "Tags : +4k, −anime")
+        self.assertEqual([m["name"] for m, _ in again.model.rows], shown)
+        again.config["rules"]["builtin"]["custom_formats"]["enabled"] = False   # critère filtré, puis décoché
+        again.close()
+        again = MainWindow()
+        self.assertIsNone(again.rule_filter.currentData())
+        again.config["rules"]["builtin"]["custom_formats"]["enabled"] = True
+        for w in (win, again):
+            w.view_filter.setCurrentIndex(0)
+            w.rule_filter.setCurrentIndex(0)
+            w.search.clear()
+            w.tag_filter.clear()
+            w.table.sortByColumn(0, Qt.AscendingOrder)
+            w.refresh()
+        again.close()
+
     def torrent_links(self, win, path):
         urls = {Path(p).name.split(" (")[0]: arr.torrent_url(m) for p, m in win.medias.items()}
         page = "https://tracker.test/fiche?id=2&t='x'"
@@ -540,6 +574,7 @@ class Arr(unittest.TestCase):
             d2.close()
 
         self.torrent_links(win, path)
+        self.saved_filters(win)
         self.edit_tags(win, wait)
 
         # Renommer ici garde le lien avec Radarr et règle l'écart.
