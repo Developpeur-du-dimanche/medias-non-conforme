@@ -31,7 +31,7 @@ class _FixDialog(QDialog):
                                 "À décocher seulement si ces fichiers n'ont pas de hardlink : c'est alors immédiat.")
         self.network.setVisible(any(fixer.is_network(m["path"]) for m in medias))
         self.network.toggled.connect(self._network_toggled)
-        self.backup = QCheckBox("Garder l'original (.bak) quand des pistes sont ajoutées ou supprimées", checked=True)
+        self.backup = QCheckBox("Garder l'original (.bak) en cas de conversion, d'ajout ou de suppression de pistes", checked=True)
         self.hardlinks = QCheckBox("Ignorer les fichiers liés (hardlinks) au lieu de les séparer")
         self.hardlinks.setToolTip("Par défaut, modifier les pistes d'un fichier lié crée une copie séparée :\n"
                                   "l'autre fichier (torrent en partage) reste intact, mais la copie prend\n"
@@ -52,7 +52,7 @@ class _FixDialog(QDialog):
 
     def to_copy(self, jobs):
         """Octets à copier parce que des fichiers réseau sont peut-être liés."""
-        return sum(m["size"] for m, c in jobs if c["edits"] and not (c["remove"] or c["add"])
+        return sum(m["size"] for m, c in jobs if c["edits"] and not fixer.rewrites_file(c)
                    and self.network.isChecked() and fixer.is_network(m["path"]))
 
     def keep_backup(self):
@@ -74,16 +74,22 @@ class EditDialog(_FixDialog):
             self.linked = os.stat(media["path"]).st_nlink > 1
         except OSError:
             self.linked = False
-        self.editable = mkv_ok and fixer.tracks_editable(media)
+        self.convertible = mkv_ok and fixer.convertible(media)
+        self.editable = mkv_ok and fixer.tracks_editable(media)     # pour un MP4 : suit la case de conversion
         lay = QVBoxLayout(self)
         if issues:
             text = QLabel("\n".join(f"• {label} : {detail}" for _, label, detail in issues), wordWrap=True)
             text.setTextFormat(Qt.PlainText)
             lay.addWidget(text)
         stem, self.ext = os.path.splitext(media["name"])
-        lay.addWidget(QLabel(f"Nom du fichier (sans {self.ext})", objectName="dim"))
+        self.name_label = QLabel(f"Nom du fichier (sans {self.ext})", objectName="dim")
+        lay.addWidget(self.name_label)
         self.name = QLineEdit(stem)
         lay.addWidget(self.name)
+        self.convert = QCheckBox("Convertir en MKV, sans réencodage : permet de modifier les pistes")
+        self.convert.setVisible(self.convertible)
+        self.convert.toggled.connect(self._convert_toggled)
+        lay.addWidget(self.convert)
 
         heads = ["Supprimer", "Type", "N°", "Codec", "Langue", "Titre"] + [FLAGS[f].capitalize() for f in self.FLAG_COLS]
         self.tracks = [t for t in media["tracks"] if t["type"] != "video"]
@@ -129,6 +135,16 @@ class EditDialog(_FixDialog):
         self.hardlinks.toggled.connect(self.update_preview)
         self.name.textChanged.connect(self.update_preview)
         self.table.itemChanged.connect(self.update_preview)
+        self.update_preview()
+
+    def _convert_toggled(self, on):
+        self.editable = on
+        self.name_label.setText(f"Nom du fichier (sans {'.mkv' if on else self.ext})")
+        for w in (self.table, self.add_btn):
+            w.setEnabled(on)
+        self.setAcceptDrops(on)
+        self.backup.setVisible(on)
+        self.hardlinks.setVisible(on)
         self.update_preview()
 
     def listen(self):
@@ -210,9 +226,12 @@ class EditDialog(_FixDialog):
         return self.table.item(r, c).checkState() == Qt.Checked
 
     def change(self):
-        name = self.name.text().strip() + self.ext
+        convert = self.convert.isChecked()
+        name = self.name.text().strip() + (".mkv" if convert else self.ext)
         change = {"name": name if name != self.media["name"] else None, "edits": {},
                   "remove": set(), "add": []}
+        if convert:
+            change["convert"] = True
         if self.editable:
             target = {}
             for r, t in enumerate(self.tracks):
@@ -257,10 +276,13 @@ class EditDialog(_FixDialog):
         notes = []  # avant la liste, pour rester visibles sans défiler
         if not text:
             text = ("Modifiez le nom ou les pistes ci-dessus." if self.editable else
+                    "Cochez « Convertir en MKV » pour modifier les pistes de ce fichier." if self.convertible else
                     "Pistes modifiables uniquement pour les MKV lisibles, avec MKVToolNix installé.")
+        elif change.get("convert") and not problem:
+            notes.append(f"La conversion recopie le fichier : prévoir {self.media['size'] / 1073741824:.1f} Go d'espace disque.")
         elif (change["remove"] or change["add"]) and not problem:
             notes.append("Ajouter ou supprimer des pistes réécrit le fichier (sans réencodage) : prévoir l'espace disque.")
-        if self.linked and not problem and (change["edits"] or change["remove"] or change["add"]):
+        if self.linked and not problem and (change["edits"] or fixer.rewrites_file(change)):
             notes.append("Fichier lié (hardlink) : il sera ignoré." if self.skip_hardlinks() else
                          f"Fichier lié (hardlink) : le lien sera rompu, l'autre fichier reste intact "
                          f"(+{self.media['size'] / 1073741824:.1f} Go sur le disque).")
@@ -307,6 +329,7 @@ class BatchFixDialog(_FixDialog):
         self.timer = QTimer(self, singleShot=True, interval=200)
         self.timer.timeout.connect(self.update_preview)
         option("name_texts", "Retirer du nom (séparés par ;)", name_texts, checked=True, mkv=False)
+        option("convert", "Convertir les MP4 en MKV, sans réencodage (nécessaire pour corriger leurs pistes)")
         option("audio_lang", "Langue des audios sans langue ou inconnue", "", "ex. fr, en, fr-CA")
         option("sub_lang", "Langue des sous-titres sans langue ou inconnue", "", "ex. fr, en, fr-CA")
         for k in ("audio_lang", "sub_lang"):
@@ -323,7 +346,9 @@ class BatchFixDialog(_FixDialog):
         self.table.horizontalHeader().setStretchLastSection(True)
         lay.addWidget(self.table, 1)
         self._footer(lay, medias)
-        self.backup.hide()  # aucune action par lot ne supprime de piste
+        self.opts["convert"][0].setEnabled(mkv_ok and any(map(fixer.convertible, medias)))
+        self.backup.hide()  # la conversion est la seule action par lot qui réécrit un fichier
+        self.opts["convert"][0].toggled.connect(self.backup.setVisible)
         self.note = "" if mkv_ok else NO_MKVTOOLNIX
         self.update_preview()
 
@@ -352,12 +377,15 @@ class BatchFixDialog(_FixDialog):
                 item.setToolTip(text)
                 self.table.setItem(r, c, item)
         self.table.resizeRowsToContents()
-        locked = sum(not fixer.tracks_editable(m) for m in self.medias)
+        locked = sum(not fixer.tracks_editable(m) and not (opts["convert"] and fixer.convertible(m)) for m in self.medias)
         text = f"{len(self._jobs)} fichier(s) à modifier sur {len(self.medias)}."
         if len(self._jobs) > PREVIEW_MAX:
             text += f" Aperçu limité aux {PREVIEW_MAX} premiers."
         if locked:
             text += f" {locked} non MKV ou illisible(s) : renommage seulement."
+        converted = [m["size"] for m, c in self._jobs if c.get("convert")]
+        if converted:
+            text += f" {len(converted)} conversion(s) en MKV : {sum(converted) / 1073741824:.1f} Go à recopier."
         size = self.to_copy(self._jobs)
         if size:
             text += f" Fichiers réseau modifiés sur une copie : {size / 1073741824:.1f} Go à copier au total."

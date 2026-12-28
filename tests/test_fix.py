@@ -58,7 +58,7 @@ class Fix(unittest.TestCase):
         self.open()
         d = BatchFixDialog(self.win, list(self.win.medias.values()), "[]", True)
         for k, (box, edit) in d.opts.items():
-            box.setChecked(True)
+            box.setChecked(k != "convert")
             if edit and k != "name_texts":
                 edit.setText("en")
         d.update_preview()
@@ -154,6 +154,110 @@ class Fix(unittest.TestCase):
             self.assertEqual([c["text"] for c in cues], [text])
         self.assertEqual((self.root / "J.mkv.bak").read_bytes(), original)
         self.assertTrue((self.root / "J.srt").exists())   # les fichiers source restent
+
+    def mp4(self, name):
+        """MP4 piégeux : piste par défaut, sous-titre forcé, titre, chapitres et pochette."""
+        srt, meta, cover = (Path(TMP.name, n) for n in ("m.srt", "m.txt", "m.png"))
+        srt.write_text("1\n00:00:00,000 --> 00:00:01,000\nÉté\n", "utf-8")
+        meta.write_text(";FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=1000\ntitle=Un\n", "utf-8")
+        run = lambda *a: subprocess.run([find_tool("ffmpeg"), "-v", "error", "-y", *map(str, a)], check=True)
+        run("-f", "lavfi", "-i", "color=s=64x64:d=1", "-frames:v", 1, cover)
+        run("-f", "lavfi", "-i", "color=s=64x64:d=2", "-f", "lavfi", "-i", "anullsrc=d=2", "-i", srt, "-i", meta, "-i", cover,
+            "-map", "0:v", "-map", "1:a", "-map", "1:a", "-map", 2, "-map", 2, "-map", 4, "-map_metadata", 3,
+            "-c:v:0", "mpeg4", "-c:v:1", "png", "-c:a:0", "aac", "-c:a:1", "ac3", "-c:s", "mov_text",
+            "-disposition:v:1", "attached_pic", "-metadata:s:a:0", "language=und", "-metadata:s:a:1", "language=eng",
+            "-metadata:s:a:1", "title=Commentaire", "-metadata:s:s:0", "language=fre", "-metadata:s:s:1", "language=eng",
+            "-disposition:s:0", "forced", self.root / name)
+
+    def state(self, name):
+        return [(t["type"], t["codec"], t["lang"], t["title"], t["flags"]) for t in self.media(name)["tracks"]]
+
+    def test_convert_mp4(self):
+        self.mp4("S.mp4")
+        (self.root / "S.fr.srt").write_text("x")
+        torrent, data, _ = self.linked("S.mp4")
+        self.open()
+        self.win.ignored.set(str(self.root / "S.mp4"), ["sub_no_lang"], True)
+        d = EditDialog(self.win, self.media("S.mp4"), [], True)
+        self.assertFalse(d.table.isEnabled() or d.ok.isEnabled())
+        self.assertIn("Cochez", d.message.text())
+        d.convert.setChecked(True)
+        self.assertTrue(d.table.isEnabled() and d.ok.isEnabled())
+        d.convert.setChecked(False)                             # renommer sans convertir reste possible
+        d.name.setText("T")
+        self.assertEqual(d.change()["name"], "T.mp4")
+        d.convert.setChecked(True)
+        d.table.item(0, 4).setText("fr-FR")
+        self.assertIn("Convertir en MKV, sans réencodage : « T.mkv »", d.message.text())
+        if os.environ.get("SHOT_MP4"):
+            d.show(); self.app.processEvents(); d.grab().save(os.environ["SHOT_MP4"])
+        r = self.run_fix(d)
+        self.assertEqual((r["ok"], r["errors"], r["skipped"], r["fatal"]), (1, [], [], ""))
+        self.assertEqual({p.name for p in self.root.iterdir()}, {"T.mkv", "S.mp4.bak", "T.fr.srt"})
+        self.assertEqual((torrent.read_bytes(), (self.root / "S.mp4.bak").read_bytes()), (data, data))
+        self.assertEqual(self.state("T.mkv"), [
+            ("video", "mpeg4", "", "", ["default"]), ("audio", "aac", "fr-FR", "", ["default"]),
+            ("audio", "ac3", "en", "Commentaire", []), ("subtitle", "subrip", "fr", "", ["default", "forced"]),
+            ("subtitle", "subrip", "en", "", [])])
+        _, info, _ = fixer._run_json([TOOLS["mkvmerge"], "-J", str(self.root / "T.mkv")])
+        self.assertEqual((len(info["chapters"]), len(info["attachments"])), (1, 1))
+        self.assertIn(str(self.root / "T.mkv"), self.win.ignored.data)       # le choix suit la conversion
+
+    def test_convert_batch(self):
+        self.mp4("U [].mp4")
+        make(self.root / "V.mp4", [("und", "default", "")])
+        make(self.root / "V.mkv", [("fre", "default", "")])     # le MKV existe déjà : V.mp4 est refusé
+        make(self.root / "W.mkv", [("und", "default", "")])
+        self.open()
+        v = {n: (self.root / n).read_bytes() for n in ("V.mp4", "V.mkv")}
+        d = BatchFixDialog(self.win, list(self.win.medias.values()), "[]", True)
+        self.assertTrue(d.backup.isHidden())
+        d.opts["audio_lang"][0].setChecked(True)
+        d.opts["audio_lang"][1].setText("fr")
+        d.update_preview()
+        self.assertFalse(any(c.get("convert") for _, c in d.jobs()))
+        d.opts["convert"][0].setChecked(True)
+        self.assertFalse(d.backup.isHidden())
+        d.backup.setChecked(False)
+        d.update_preview()
+        self.assertIn("2 conversion(s)", d.message.text())
+        r = self.run_fix(d)
+        self.assertEqual((r["ok"], [Path(p).name for p, _ in r["errors"]]), (2, ["V.mp4"]))
+        self.assertIn("Existe déjà", r["errors"][0][1])
+        self.assertEqual({p.name for p in self.root.iterdir()}, {"U.mkv", "V.mp4", "V.mkv", "W.mkv"})
+        self.assertEqual({n: (self.root / n).read_bytes() for n in v}, v)
+        self.assertEqual(self.state("U.mkv")[1][2], "fr")
+
+    def test_convert_failures(self):
+        self.mp4("X.mp4")
+        (self.root / "X.srt").write_text("x")
+        self.open()
+        m, before = self.media("X.mp4"), {p.name: p.read_bytes() for p in self.root.iterdir()}
+        change = {"name": "Y.mkv", "edits": {}, "remove": set(), "add": [], "convert": True}
+        intact = lambda: self.assertEqual({p.name: p.read_bytes() for p in self.root.iterdir()}, before)
+        with self.assertRaises(fixer.FixError):
+            fixer.Fixer(TOOLS).apply(m, {**change, "name": "Y.mp4"})
+        for keep in (True, False):
+            with open(self.root / "X.mp4", "rb"):               # original verrouillé (lecture en cours)
+                with self.assertRaises(OSError):
+                    fixer.Fixer(TOOLS, keep_backup=keep).apply(m, change)
+            intact()
+        real_run, real_disk = fixer._run, fixer.shutil.disk_usage
+        try:
+            fixer._run = lambda cmd, *_: (real_run(cmd), (2, "disque plein"))[1]
+            with self.assertRaisesRegex(fixer.FixError, "disque plein"):
+                fixer.Fixer(TOOLS).apply(m, change)
+            fixer._run = lambda cmd, *_: real_run(
+                ["3:0" if cmd[i - 1] == "--forced-display-flag" else x for i, x in enumerate(cmd)])
+            with self.assertRaisesRegex(fixer.FixError, "ne correspond pas"):      # résultat inexact : refusé
+                fixer.Fixer(TOOLS).apply(m, change)
+            fixer._run = real_run
+            fixer.shutil.disk_usage = lambda _p: type("U", (), {"free": 1000})
+            with self.assertRaisesRegex(fixer.FixError, "Espace disque"):
+                fixer.Fixer(TOOLS).apply(m, change)
+        finally:
+            fixer._run, fixer.shutil.disk_usage = real_run, real_disk
+        intact()
 
     def test_guess(self):
         g = subtitles.guess_from_name

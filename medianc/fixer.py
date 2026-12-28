@@ -3,7 +3,8 @@
 Une correction (« change ») : {"name": nouveau nom ou None,
                                "edits": {(type, n): {"lang", "title", "flags"}},   # valeurs finales modifiées
                                "remove": {(type, n), ...},
-                               "add": [{"path", "codec", "lang", "title", "flags"}]}   # sous-titres externes
+                               "add": [{"path", "codec", "lang", "title", "flags"}],   # sous-titres externes
+                               "convert": True}   # facultatif : MP4 réécrit en MKV, "name" finit alors par .mkv
 """
 import ctypes
 import json
@@ -35,6 +36,7 @@ ADD_FLAGS = {
     "forced": "--forced-display-flag", "hearing_impaired": "--hearing-impaired-flag",
     "visual_impaired": "--visual-impaired-flag", "original": "--original-flag", "comment": "--commentary-flag",
 }
+CONVERTIBLE_EXTS = {".mp4", ".m4v", ".mov"}
 MKV_KIND = {"video": "video", "audio": "audio", "subtitle": "subtitles"}
 
 
@@ -81,6 +83,15 @@ def tracks_editable(media):
     return not media["error"] and media["ext"] == ".mkv" and "matroska" in media["container"]
 
 
+def convertible(media):
+    """MP4 que mkvmerge peut réécrire en MKV, ce qui rend ses pistes modifiables."""
+    return not media["error"] and media["ext"] in CONVERTIBLE_EXTS and "mp4" in media["container"]
+
+
+def rewrites_file(change):
+    return bool(change["remove"] or change["add"] or change.get("convert"))
+
+
 def name_error(name):
     if not name or name.startswith("."):
         return "Le nom est vide"
@@ -105,11 +116,14 @@ def clean_name(media, texts):
 
 
 def propose(media, opts):
-    """opts : name_texts, audio_lang, sub_lang, title_flags, one_default, regions (vide/False = inactif)."""
+    """opts : name_texts, audio_lang, sub_lang, title_flags, one_default, regions, convert (vide/False = inactif)."""
     change = {"name": None, "edits": {}, "remove": set(), "add": []}
     if opts.get("name_texts"):
         change["name"] = clean_name(media, opts["name_texts"])
-    if not tracks_editable(media):
+    if opts.get("convert") and convertible(media):
+        change["convert"] = True
+        change["name"] = os.path.splitext(change["name"] or media["name"])[0] + ".mkv"
+    elif not tracks_editable(media):
         return change
     target = {(t["type"], t["n"]): {"lang": t["lang"], "title": t["title"], "flags": list(t["flags"])}
               for t in media["tracks"] if t["type"] != "video"}
@@ -156,12 +170,14 @@ def diff(media, target):
 
 
 def is_empty(change):
-    return not (change["name"] or change["edits"] or change["remove"] or change["add"])
+    return not (change["name"] or change["edits"] or change["remove"] or change["add"] or change.get("convert"))
 
 
 def describe_change(media, change):
     out = []
-    if change["name"]:
+    if change.get("convert"):
+        out.append(f"Convertir en MKV, sans réencodage : « {change['name']} »")
+    elif change["name"]:
         out.append(f"Renommer en « {change['name']} »")
     for t in media["tracks"]:
         key = (t["type"], t["n"])
@@ -198,6 +214,14 @@ def _signature(track_list):
 def _added(change):
     """Pistes ajoutées, numérotées après toutes celles d'origine."""
     return [{**a, "type": "subtitle", "n": 10000 + i} for i, a in enumerate(change["add"])]
+
+
+def _mkv_track(track, mkv):
+    """Piste d'un MP4 telle qu'elle doit être dans le MKV ; mkv : la même, vue par mkvmerge."""
+    return {**track, "codec": "subrip" if track["codec"] == "mov_text" else track["codec"],
+            "lang": track["lang"] if is_known(track["lang"]) else "",
+            "title": track["title"] or mkv["properties"].get("track_name") or "",   # ffprobe ne lit pas ceux des MP4
+            "flags": [f for f in track["flags"] if f in FLAG_PROPS]}
 
 
 def _expected(media, change):
@@ -274,7 +298,7 @@ class Fixer:
 
     def rewrites(self, media, change):
         """Vrai si la correction recopie tout le fichier (long), faux si elle est quasi immédiate."""
-        if change["remove"] or change["add"]:
+        if rewrites_file(change):
             return True
         if not change["edits"]:
             return False
@@ -343,15 +367,41 @@ class Fixer:
             if os.path.exists(tmp):
                 os.remove(tmp)
 
-    def _remux(self, media, change, wanted):
+    def _conversion(self, media, change, found):
+        """(média avec ses pistes telles qu'attendues dans le MKV, options mkvmerge).
+
+        Tout est imposé : sinon mkvmerge met « défaut » sur chaque piste et perd « forcé »."""
+        if len(found["video"]) != sum(t["type"] == "video" for t in media["tracks"]):
+            raise FixError("ffprobe et mkvmerge ne voient pas les mêmes pistes : fichier non modifié")
+        base = {**media, "tracks": [_mkv_track(t, found[t["type"]][t["n"] - 1]) for t in media["tracks"]]}
+        options = []
+        for t in base["tracks"]:
+            if (t["type"], t["n"]) in change["remove"]:
+                continue
+            final, n = {**t, **change["edits"].get((t["type"], t["n"]), {})}, found[t["type"]][t["n"] - 1]["id"]
+            options += ["--language", f"{n}:{final['lang'] or 'und'}", "--track-name", f"{n}:{final['title']}",
+                        "--default-track-flag", f"{n}:{int('default' in final['flags'])}"]
+            for f, opt in ADD_FLAGS.items():
+                if f in final["flags"]:
+                    options += [opt, f"{n}:1"]
+        return base, options
+
+    def _remux(self, media, change, wanted, final=None, before_swap=lambda: None, undo=lambda: None):
+        """final : chemin du MKV en cas de conversion ; before_swap / undo : renommages liés, une fois le MKV vérifié."""
         path = media["path"]
         tmp = self._tmp(path)
         found = self._mkv_tracks(path, media["tracks"])
+        if final and shutil.disk_usage(media["folder"]).free < media["size"] + (64 << 20):
+            raise FixError(f"Espace disque insuffisant pour la conversion ({media['size'] / 1073741824:.1f} Go nécessaires)")
+        before = os.stat(path)
         cmd = [self.mkvmerge, "--gui-mode", "-o", tmp]
         for kind, opt in (("audio", "--audio-tracks"), ("subtitle", "--subtitle-tracks")):
             ids = [str(found[kind][n - 1]["id"]) for k, n in sorted(change["remove"]) if k == kind]
             if ids:
                 cmd += [opt, "!" + ",".join(ids)]
+        if final:
+            media, options = self._conversion(media, change, found)
+            cmd += options
         try:
             cmd.append(path)
             for a in change["add"]:
@@ -363,16 +413,25 @@ class Fixer:
                 if os.path.splitext(a["path"])[1].lower() != ".sup":
                     cmd += ["--sub-charset", f"0:{detect_charset(a['path'], a['lang']) or 'UTF-8'}"]
                 cmd.append(a["path"])
-            code, out = _run(cmd, self.stopped, lambda f: self.progress("réécriture", f))
+            code, out = _run(cmd, self.stopped, lambda f: self.progress("conversion" if final else "réécriture", f))
             self.progress("vérification", 1)
             if code not in (0, 1):
                 raise FixError(f"mkvmerge : {out.splitlines()[-1] if out else code}")
-            self._edit(tmp, wanted, change["edits"])
+            if not final:
+                self._edit(tmp, wanted, change["edits"])
             self._verify(tmp, media, change)
-            if self.keep_backup or code == 1:  # avertissement de mkvmerge : on garde toujours l'original
-                backup, i = path + ".bak", 2
-                while os.path.exists(backup):
-                    backup, i = f"{path}.bak{i}", i + 1
+            if final:
+                after = os.stat(path)
+                if (after.st_size, after.st_mtime_ns) != (before.st_size, before.st_mtime_ns):
+                    raise FixError("Le fichier a changé pendant la conversion : original conservé")
+                before_swap()
+                try:
+                    self._replace_by(tmp, path, final, self.keep_backup or code == 1)
+                except OSError:
+                    undo()
+                    raise
+            elif self.keep_backup or code == 1:  # avertissement de mkvmerge : on garde toujours l'original
+                backup = self._backup_name(path)
                 os.rename(path, backup)
                 try:
                     os.rename(tmp, path)
@@ -384,6 +443,40 @@ class Fixer:
         finally:
             if os.path.exists(tmp):
                 os.remove(tmp)
+
+    @staticmethod
+    def _backup_name(path):
+        backup, i = path + ".bak", 2
+        while os.path.exists(backup):
+            backup, i = f"{path}.bak{i}", i + 1
+        return backup
+
+    def _replace_by(self, tmp, path, final, keep):
+        """Met le MKV en place, puis écarte l'original ; si celui-ci est verrouillé, tout revient comme avant."""
+        if os.path.exists(final):
+            raise FixError(f"Existe déjà : {os.path.basename(final)}")
+        os.rename(tmp, final)
+        try:
+            if keep:
+                os.rename(path, self._backup_name(path))
+            else:
+                os.remove(path)
+        except OSError:
+            os.remove(final)
+            raise
+
+    @staticmethod
+    def _rename_all(pairs):
+        """Tout ou rien."""
+        done = []
+        try:
+            for old, new in pairs:
+                os.rename(old, new)
+                done.append((old, new))
+        except OSError:
+            for old, new in reversed(done):
+                os.rename(new, old)
+            raise
 
     def _verify(self, path, media, change):
         got = self.probe(path)
@@ -428,8 +521,11 @@ class Fixer:
         """Renvoie le chemin final. Lève FixError, Skipped ou OSError."""
         path, self.unlinked = media["path"], False
         renames = self._rename_plan(media, change["name"]) if change["name"] else []
-        if change["edits"] or change["remove"] or change["add"]:
-            if not tracks_editable(media):
+        convert = change.get("convert")
+        if change["edits"] or rewrites_file(change):
+            if convert and not (convertible(media) and change["name"].lower().endswith(".mkv")):
+                raise FixError("Ce fichier ne peut pas être converti en MKV")
+            if not convert and not tracks_editable(media):
                 raise FixError("Seules les pistes des fichiers MKV sont modifiables")
             for a in change["add"]:
                 if not os.path.isfile(a["path"]):
@@ -449,7 +545,11 @@ class Fixer:
                 raise FixError("Impossible de supprimer toutes les pistes audio")
             wanted = [{**t, "_flags": t["flags"]} for t in media["tracks"]
                       if (t["type"], t["n"]) not in change["remove"]] + _added(change)
-            if change["remove"] or change["add"]:
+            if convert:
+                others = [(old, new) for old, new in renames[1:] if old != new]
+                self._remux(media, change, wanted, renames[0][1], lambda: self._rename_all(others),
+                            lambda: self._rename_all([(new, old) for old, new in others]))
+            elif change["remove"] or change["add"]:
                 self._remux(media, change, wanted)
             elif linked or (self.network_copy and is_network(path)):
                 self._edit_separately(media, change, wanted)
@@ -457,15 +557,8 @@ class Fixer:
                 self._edit(path, wanted, change["edits"])
                 self._verify(path, media, change)
             self.unlinked = linked
-        done = []
-        try:
-            for old, new in renames:
-                os.rename(old, new)
-                done.append((old, new))
-        except OSError:
-            for old, new in reversed(done):
-                os.rename(new, old)
-            raise
+        if not convert:
+            self._rename_all(renames)
         return renames[0][1] if renames else path
 
 

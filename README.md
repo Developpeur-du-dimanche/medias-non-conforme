@@ -98,6 +98,9 @@ Sélectionner un ou plusieurs fichiers puis **Corriger…**. Rien n'est écrit a
 - Plusieurs fichiers : nettoyage du nom, langue des pistes sans langue, VFF/VFQ, flags, piste par défaut.
 - Le renommage marche pour tous les formats (les `.srt`, `.nfo`… du même nom suivent).
   Les pistes ne sont modifiables que pour les MKV, avec MKVToolNix.
+- **MP4, M4V, MOV** : cocher « Convertir en MKV » (un fichier ou par lot) pour pouvoir corriger leurs pistes. Rien n'est
+  réencodé ; chapitres, pochette et sous-titres suivent (les sous-titres MP4 deviennent du SRT). Le MKV est relu et
+  comparé avant de remplacer l'original, gardé en `.mp4.bak` par défaut.
 - Seul l'ajout ou la suppression de pistes réécrit le fichier ; l'original est gardé en `.bak` par défaut.
 - Fichier lié (hardlink) : toute modification de piste se fait sur une copie qui remplace le fichier de la
   médiathèque. Le lien est rompu, l'autre fichier (torrent) reste intact. Une case permet de les ignorer.
