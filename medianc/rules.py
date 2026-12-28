@@ -2,7 +2,7 @@
 import re
 from dataclasses import dataclass, field
 
-from .arr import comparison, grab_date
+from .arr import comparison, grab_date, unseen
 from .languages import fold, is_known, norm_lang
 from .probe import FLAGS
 
@@ -185,12 +185,18 @@ def _custom_formats(m, p):
 
 
 def _arr_untracked(m, p):
-    return ["Aucun fichier de ce nom dans Radarr/Sonarr"] if m.get("arr") and not m["arr"]["file"] else []
+    return ["Ni ce fichier ni son dossier ne sont connus de Radarr/Sonarr, ou c'est un doublon"] if m.get("arr") and not m["arr"]["file"] else []
 
 
 def _arr_no_release(m, p):
     f = (m.get("arr") or {}).get("file")
-    return [f"{m['arr']['ctx'].name} ne connaît pas la release d'origine"] if f and not f["release"] else []
+    known = not f or f["release"] or f.get("missing")   # sans fichier côté Radarr, voir _arr_unseen
+    return [] if known else [f"{m['arr']['ctx'].name} ne connaît pas la release d'origine"]
+
+
+def _arr_unseen(m, p):
+    text = unseen(m)
+    return [text] if text else []
 
 
 def _unreadable(m, p):
@@ -211,6 +217,7 @@ BUILTIN = [
          [Param("missing", "Signaler les manquants", True), Param("extra", "Signaler ceux en trop", True),
           Param("ignore", "À ignorer (séparés par ;)", "", "Nom du custom format")], True),
     Rule("arr_untracked", "Fichier non suivi par Radarr/Sonarr", _arr_untracked),
+    Rule("arr_unseen", "Radarr à actualiser (fichier absent ou renommé)", _arr_unseen),
     Rule("arr_no_release", "Release d'origine inconnue de Radarr/Sonarr", _arr_no_release),
     Rule("multi_default", "Plusieurs pistes par défaut", _multi_default),
     Rule("no_default_audio", "Aucun audio par défaut", _no_default_audio),

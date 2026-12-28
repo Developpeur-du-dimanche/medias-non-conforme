@@ -14,7 +14,7 @@ from urllib.parse import parse_qs, urlparse
 from PySide6.QtCore import Qt, QUrl
 from PySide6.QtWidgets import QMenu
 from test_app import TMP, make
-from medianc import arr
+from medianc import arr, rules
 from medianc.arrdialog import ArrDialog
 from medianc.fixdialogs import EditDialog
 from medianc.tagdialog import TagDialog
@@ -241,6 +241,45 @@ class Arr(unittest.TestCase):
         for text in ("2026-12-23T01:07:15Z", "2026-12-23T01:07:15.1234567Z"):
             self.assertEqual(arr.grab_date({"grabbed": text}), local)
         self.assertEqual((arr.grab_date({}), arr.grab_date({"grabbed": "?"})), ("", ""))
+
+    def test_folder_link(self):
+        """Radarr en retard : film cru sans fichier, fichier renommé, doublon."""
+        server, url = serve(RADARR)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        root = "/movies/Local"
+        server.api["movie"] = [
+            {**movie(1, "Perdu", ""), "path": f"{root}/Pérdu (1993) [imdbid-tt1]/", "tags": [1]},
+            {**movie(2, "Bon", ""), "path": f"{root}/Bon (2020) [imdbid-tt2]"},
+            {**movie(3, "Vrac", ""), "path": f"{root}/Vrac (2020) [imdbid-tt3]"}]
+        del server.api["movie"][0]["movieFile"]
+        server.api["movie"][1]["movieFile"]["path"] = f"{root}/Bon (2020) [imdbid-tt2]/Bon (2020) [VFQ].mkv"
+        server.api["movie"][2]["movieFile"]["path"] = f"{root}/Vrac.mkv"        # hors du dossier du film
+        store = arr.ArrStore(Path(TMP.name, "absent.json"))
+        store.data = {"i": json.loads(json.dumps(arr.sync(arr.Client(url, "cle"))))}
+        store.configure([{"id": "i", "name": "Films", "url": url}])
+
+        def link(*paths):
+            medias = [{"path": p, "name": os.path.basename(p)} for p in paths]
+            store.attach_all(medias)
+            return medias
+        d = "Z:\\Films\\"
+        lost, = link(d + "PE\u0301RDU (1993) [imdbid-tt1]\\Perdu (1993) [VFF].mkv")      # accent décomposé, casse
+        self.assertEqual((arr.tags(lost), arr.comparison(lost), arr.unseen(lost)),
+                         (["4k"], None, "Films connaît ce film mais le croit sans fichier"))
+        self.assertEqual(arr.page_url(lost), url + "/movie/1001")
+        self.assertEqual([len(f(lost, {})) for f in (rules._arr_untracked, rules._arr_no_release, rules._arr_unseen)], [0, 0, 1])
+        self.assertEqual(list(arr.targets([lost])[0]), [("i", 1)])
+        store.renamed(lost, "Z:\\x\\Autre.mkv")
+        self.assertTrue(link(lost["path"])[0]["arr"]["file"])                    # le dossier n'a pas été pris pour un fichier
+        renamed, = link(d + "Bon (2020) [imdbid-tt2]\\Bon (2020) [VFF HDR10].mkv")
+        self.assertEqual(arr.unseen(renamed), "Films connaît ce fichier sous un autre nom : Bon (2020) [VFQ].mkv")
+        self.assertEqual(arr.comparison(renamed)["missing"], [])
+        exact, double = link(d + "Local\\Bon (2020) [imdbid-tt2]\\Bon (2020) [VFQ].mkv", renamed["path"])
+        self.assertEqual((arr.unseen(exact), bool(exact["arr"]["file"]), double["arr"]["file"]), ("", True, None))
+        self.assertEqual(len(rules._arr_untracked(double, {})), 1)
+        for p in (d + "Local\\Inconnu.mkv", "Z:\\Autre.mkv", "Autre.mkv"):    # une racine n'est pas un dossier de film
+            self.assertIsNone(link(p)[0]["arr"]["file"], p)
 
     def test_errors(self):
         for url, key, text in ((self.r_url, "faux", "Clé API"), ("http://127.0.0.1:9", "cle", "Connexion impossible"),

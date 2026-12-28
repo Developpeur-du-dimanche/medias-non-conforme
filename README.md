@@ -83,7 +83,9 @@ se fait à l'enregistrement puis après chaque scan ; elle ne fait que lire.
   filtrés par critère, tag ou recherche) ou sur la sélection. Case cochée : tag partout ; décochée : nulle part ;
   grisée : inchangé. C'est la seule écriture faite dans Radarr/Sonarr, et elle ne touche que les tags. Un tag de série
   vaut pour toute la série. Renommer ou supprimer un tag se fait dans Radarr/Sonarr.
-- Les fichiers sont associés par nom puis par dossiers parents : les chemins Docker/NAS peuvent différer.
+- Les fichiers sont associés par leur nom, les dossiers parents départageant les homonymes : les chemins Docker/NAS
+  peuvent différer. À défaut, un film est associé par le nom de son dossier, même si Radarr le croit sans fichier.
+  Le critère « Radarr à actualiser » liste ces cas. Un doublon dont l'autre exemplaire est suivi reste « non suivi ».
 - La clé API est enregistrée en clair dans `%LOCALAPPDATA%\MediaNonConforme\config.json`.
 
 ## Corriger

@@ -811,8 +811,7 @@ class MainWindow(QMainWindow):
             lib = Library(self.db_path)
             medias = lib.load(*scope)
             lib.close()
-        for m in medias:
-            self.arr.attach(m)
+        self.arr.attach_all(medias)
         self.medias = {m["path"]: m for m in medias}
         self.save_config()
         self.reevaluate()
@@ -1008,6 +1007,11 @@ class MainWindow(QMainWindow):
             links.append(("torrent", f"Voir la fiche sur {f['indexer']}" if f["indexer"] else "Voir la fiche du torrent"))
         pages = " · ".join(f"<a style='color:#5b9dd9' href='{k}:'>{e(text)}</a>" for k, text in links)
         pages = f"<p>{pages}</p>" if pages else ""
+        late = arr.unseen(media)
+        if late:
+            pages = f"<p>{e(late)}. Dans Radarr : « Refresh &amp; Scan » sur le film, puis relancer un scan ici.</p>" + pages
+        if f.get("missing"):
+            return pages
         if not f["release"]:
             return f"<p><b>{e(ctx.name)}</b> : release d'origine inconnue.</p>{pages}"
         date = arr.grab_date(f)

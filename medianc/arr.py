@@ -7,6 +7,7 @@ import http.client
 import json
 import os
 import re
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -98,6 +99,11 @@ def _names(resource):
     return [f["name"] for f in resource.get("customFormats") or []]
 
 
+def _parts(path):
+    """Éléments d'un chemin, comparables entre Windows, Linux et macOS."""
+    return re.split(r"[\\/]+", unicodedata.normalize("NFC", path).lower().rstrip("\\/"))
+
+
 def _quality(resource):
     return ((resource.get("quality") or {}).get("quality") or {}).get("name")
 
@@ -153,7 +159,7 @@ def sync(client, previous=None, progress=lambda text: None, stopped=lambda: Fals
         info = f.get("mediaInfo") or {}
         quality = _quality(f)
         files.append({
-            "id": f["id"], "owner": f.get(owner), "path": f.get("path", ""), "title": item.get("title", ""), "naming": kind,
+            "id": f.get("id"), "owner": f.get(owner), "path": f.get("path", ""), "title": item.get("title", ""), "naming": kind,
             "quality": quality, "slug": str(item.get("titleSlug") or ""),
             "profile": str(item.get("qualityProfileId", "")),
             "tags": sorted(labels[t] for t in item.get("tags") or [] if t in labels),
@@ -164,8 +170,9 @@ def sync(client, previous=None, progress=lambda text: None, stopped=lambda: Fals
                                        info.get("audioCodec")) if x]})
     if movies:
         for m in get("movie"):
-            if m.get("movieFile"):
-                add({"movieId": m["id"], **m["movieFile"]}, m, "movie")
+            # Un film sans fichier est gardé : son dossier suffit à le relier (voir ArrStore.attach).
+            add({"movieId": m["id"], "path": m.get("path") or "", **(m.get("movieFile") or {})}, m, "movie")
+            files[-1].update(folder=_parts(m.get("path") or "")[-1], missing=not m.get("movieFile"))
     else:
         series = [s for s in get("series") if (s.get("statistics") or {}).get("episodeFileCount", 1)]
         with ThreadPoolExecutor(4) as pool:
@@ -445,30 +452,56 @@ class ArrStore:
             self.data = json.loads(path.read_text("utf-8"))
         except (OSError, ValueError):
             self.data = {}
-        self.contexts, self.index = {}, {}
+        self.contexts, self.index, self.folders = {}, {}, {}
 
     def configure(self, instances):
         """À rappeler quand les instances ou leurs données changent."""
-        self.contexts, self.index = {}, {}
+        self.contexts, self.index, self.folders = {}, {}, {}
         for i in instances:
             data = self.data.get(i["id"])
             if not data:
                 continue
             ctx = self.contexts[i["id"]] = Context(i["name"] or data["app"], data, base_url(i["url"]), i["id"])
             for f in data["files"]:
-                parts = re.split(r"[\\/]+", f["path"].lower())
-                self.index.setdefault(parts[-1], []).append((parts, ctx, f))
+                parts = _parts(f["path"])
+                if not f.get("missing"):
+                    self.index.setdefault(parts[-1], []).append((parts, ctx, f))
+                if f.get("folder"):     # films seulement : « Season 1 » ne désigne pas une série
+                    folder = parts if f["missing"] else parts[:-1]
+                    if folder[-1] == f["folder"]:
+                        self.folders.setdefault(f["folder"], []).append((folder, ctx, f))
 
     def attach(self, media):
-        """media["arr"] : None si rien n'est synchronisé, sinon {"ctx", "file"} (file None si non suivi).
+        """media["arr"] : None si rien n'est synchronisé, sinon {"ctx", "file", "folder"} (file None si non suivi).
 
-        Les chemins vus par Radarr (Docker, NAS…) diffèrent souvent : on compare à partir de la fin."""
+        Le nom du fichier d'abord ; à défaut ("folder" vrai), le dossier du film : Radarr peut ignorer un renommage
+        récent ou croire le fichier disparu."""
         media["arr"] = None
         if not self.contexts:
             return
-        parts = re.split(r"[\\/]+", media["path"].lower())
+        parts = _parts(media["path"])
+        found, folder = self._closest(parts, self.index.get(parts[-1], [])), False
+        if not found and parts[-1] not in self.index:
+            found, folder = self._closest(parts[:-1], self.folders.get(parts[-2] if len(parts) > 1 else "", [])), True
+        media["arr"] = {"ctx": found[0], "file": found[1], "folder": folder} if found else {
+            "ctx": None, "file": None, "folder": False}
+
+    def attach_all(self, medias):
+        """Un fichier que Radarr suit déjà ailleurs n'est pas aussi celui d'un doublon ou d'un bonus voisin."""
+        for m in medias:
+            self.attach(m)
+        exact = {id(m["arr"]["file"]) for m in medias if m["arr"] and m["arr"]["file"] and not m["arr"]["folder"]}
+        for m in medias:
+            if m["arr"] and m["arr"]["folder"] and id(m["arr"]["file"]) in exact:
+                m["arr"] = {"ctx": None, "file": None, "folder": False}
+
+    @staticmethod
+    def _closest(parts, candidates):
+        """(contexte, fichier) dont le chemin ressemble le plus ; None si aucun ou si plusieurs se valent.
+
+        Les chemins vus par Radarr (Docker, NAS…) diffèrent souvent : on compare à partir de la fin."""
         scored = []
-        for theirs, ctx, f in self.index.get(parts[-1], []):
+        for theirs, ctx, f in candidates:
             n = 0
             for a, b in zip(reversed(parts), reversed(theirs)):
                 if a != b:
@@ -476,10 +509,7 @@ class ArrStore:
                 n += 1
             scored.append((n, ctx, f))
         scored.sort(key=lambda x: -x[0])
-        if scored and (len(scored) == 1 or scored[0][0] > scored[1][0]):
-            media["arr"] = {"ctx": scored[0][1], "file": scored[0][2]}
-        else:
-            media["arr"] = {"ctx": None, "file": None}
+        return scored[0][1:] if scored and (len(scored) == 1 or scored[0][0] > scored[1][0]) else None
 
     def labels(self):
         """Tous les tags connus, même inutilisés."""
@@ -497,13 +527,24 @@ class ArrStore:
     def renamed(self, media, new_path):
         """Suit un renommage fait ici, en attendant que Radarr rescanne."""
         f = (media.get("arr") or {}).get("file")
-        if f:
+        if f and not f.get("missing"):      # sans fichier, le chemin est celui du dossier
             f["path"] = re.sub(r"[^\\/]*$", lambda _: os.path.basename(new_path), f["path"], count=1)
 
     def save(self):
         tmp = self.path.with_suffix(".tmp")
         tmp.write_text(json.dumps(self.data, ensure_ascii=False), "utf-8")
         tmp.replace(self.path)
+
+
+def unseen(media):
+    """Ce que Radarr ignore du fichier d'un film relié par son dossier ; "" s'il est à jour."""
+    link = media.get("arr") or {}
+    if not link.get("folder"):
+        return ""
+    if link["file"]["missing"]:
+        return f"{link['ctx'].name} connaît ce film mais le croit sans fichier"
+    name = re.split(r"[\\/]+", link["file"]["path"])[-1]
+    return f"{link['ctx'].name} connaît ce fichier sous un autre nom : {name}"
 
 
 def grab_date(f):
