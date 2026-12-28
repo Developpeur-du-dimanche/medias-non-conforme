@@ -61,7 +61,7 @@ class ArrDialog(QDialog):
         page = QWidget()
         pl = QVBoxLayout(page)
         help_text = QLabel("Clé API : dans Radarr ou Sonarr, Settings → General → Security. "
-                           "Le logiciel ne fait que lire : rien n'est modifié côté Radarr/Sonarr.",
+                           "La synchronisation ne fait que lire ; seul « Modifier les tags… » écrit dans Radarr/Sonarr.",
                            objectName="dim", wordWrap=True)
         pl.addWidget(help_text)
         self.grid = QGridLayout()

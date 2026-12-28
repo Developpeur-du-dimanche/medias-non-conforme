@@ -19,6 +19,8 @@ import regex
 from .languages import fold
 
 PAGE = 500
+EDIT = 100  # fiches modifiées par requête
+TAG_LABEL = re.compile(r"[a-z0-9-]+")  # imposé par Radarr/Sonarr à la création
 REGEX_SPECS = {"ReleaseTitleSpecification": "titre", "ReleaseGroupSpecification": "groupe",
                "EditionSpecification": "édition"}
 
@@ -42,6 +44,17 @@ def base_url(url):
     return url if re.match(r"https?://", url, re.I) else "http://" + url
 
 
+def _reason(error):
+    """Explication donnée par le serveur : [{"errorMessage"}] ou {"message"}."""
+    try:
+        data = json.loads(error.read().decode("utf-8"))
+        items = data if isinstance(data, list) else [data]
+        text = ", ".join(str(x.get("errorMessage") or x.get("message") or "") for x in items)
+    except (OSError, ValueError, AttributeError):
+        text = ""
+    return f" : {text[:300]}" if text else ""
+
+
 class Client:
     def __init__(self, url, key, timeout=120):
         self.url = base_url(url)
@@ -49,15 +62,23 @@ class Client:
         self.opener = urllib.request.build_opener(_NoRedirect)
 
     def get(self, path, **params):
-        url = f"{self.url}/api/v3/{path}" + ("?" + urllib.parse.urlencode(params) if params else "")
+        return self._request("GET", path + ("?" + urllib.parse.urlencode(params) if params else ""))
+
+    def send(self, method, path, body):
+        return self._request(method, path, json.dumps(body).encode())
+
+    def _request(self, method, path, body=None):
+        headers = {"X-Api-Key": self.key, "Accept": "application/json"}
+        if body is not None:
+            headers["Content-Type"] = "application/json"
         try:
-            req = urllib.request.Request(url, headers={"X-Api-Key": self.key, "Accept": "application/json"})
+            req = urllib.request.Request(f"{self.url}/api/v3/{path}", body, headers, method=method)
             with self.opener.open(req, timeout=self.timeout) as r:
                 return json.loads(r.read().decode("utf-8"))
         except urllib.error.HTTPError as e:
             raise ArrError({401: "Clé API refusée", 403: "Accès refusé",
                             404: f"Introuvable : /api/v3/{path} (adresse ou version ?)"}
-                           .get(e.code, f"Erreur HTTP {e.code} sur /api/v3/{path}")) from e
+                           .get(e.code, f"Erreur HTTP {e.code} sur /api/v3/{path}{_reason(e)}")) from e
         except urllib.error.URLError as e:
             raise ArrError(f"Connexion impossible : {e.reason}") from e
         except (OSError, ValueError, http.client.HTTPException) as e:  # délai dépassé, page HTML, adresse invalide…
@@ -191,7 +212,7 @@ def sync(client, previous=None, progress=lambda text: None, stopped=lambda: Fals
     cache = dict(previous["parsed"]) if previous and previous.get("digest") == digest else {}
     used = {}
     for i, f in enumerate(files, 1):
-        scene, owner_id, quality = f.pop("scene"), f.pop("owner"), f.pop("quality")
+        scene, owner_id, quality = f.pop("scene"), f["owner"], f.pop("quality")
         grab = grab_of(imports.get(str(f.pop("id"))), owner_id)
         if grab:
             f.update(_origin(grab), source="historique")
@@ -213,9 +234,53 @@ def sync(client, previous=None, progress=lambda text: None, stopped=lambda: Fals
     formats = {"movie": naming.get("standardMovieFormat")} if movies else {
         k: naming.get(k + "EpisodeFormat") for k in ("standard", "daily", "anime")}
     return {"app": app, "version": version, "digest": digest, "formats": _formats(raw_formats),
-            "profiles": profiles,
+            "profiles": profiles, "labels": sorted(labels.values()),
             "naming": {k: v or "" for k, v in formats.items()}, "files": files, "parsed": used,
             "synced": datetime.now().isoformat(timespec="seconds")}
+
+
+# --- Modification des tags (seule écriture faite dans Radarr/Sonarr) ---------
+
+def new_tag_result():
+    return {"tags": {}, "changed": set(), "gone": 0, "created": []}
+
+
+def apply_tags(client, items, add, remove, out, progress=lambda text: None, stopped=lambda: False):
+    """Ajoute et retire des tags sur des fiches {id: slug} ; out (new_tag_result) est rempli au fur et à mesure.
+
+    L'état réel est relu avant d'écrire : le serveur refuse tout le lot si une fiche n'existe plus, et un
+    identifiant peut désigner un autre film si sa base a été recréée (d'où la vérification du slug)."""
+    app, _ = client.status()
+    path, key = ("movie", "movieIds") if app == "Radarr" else ("series", "seriesIds")
+    progress(f"{app} : lecture des fiches…")
+    live = {m["id"]: set(m.get("tags") or []) for m in client.get(path)
+            if m["id"] in items and str(m.get("titleSlug") or "") == items[m["id"]]}
+    out["gone"] = len(items) - len(live)
+    ids = {t["label"]: t["id"] for t in client.get("tag")}
+
+    def edit(action, tags, targets):
+        for i in range(0, len(targets), EDIT):
+            if stopped():
+                raise Stopped
+            progress(f"{app} : tags, {i} / {len(targets)} ({'ajout' if action == 'add' else 'retrait'})")
+            labels = {n: label for label, n in ids.items()}
+            for m in client.send("PUT", f"{path}/editor", {key: targets[i:i + EDIT], "tags": tags, "applyTags": action}):
+                live[m["id"]] = set(m.get("tags") or [])
+                out["changed"].add(m["id"])
+                out["tags"][m["id"]] = sorted(labels[t] for t in live[m["id"]] if t in labels)
+
+    if stopped():
+        raise Stopped
+    if live:
+        for label in add:
+            if label not in ids:
+                ids[label] = client.send("POST", "tag", {"label": label})["id"]
+                out["created"].append(label)
+    for action, wanted in (("add", add), ("remove", remove)):
+        tags = [ids[label] for label in wanted if label in ids]
+        targets = [n for n, has in live.items() if (set(tags) - has if action == "add" else has & set(tags))]
+        if targets:
+            edit(action, tags, targets)
 
 
 # --- Comparaison avec le nom du fichier --------------------------------------
@@ -257,8 +322,8 @@ def _written_forms(name):
 class Context:
     """Une instance synchronisée, prête pour les comparaisons."""
 
-    def __init__(self, name, data, url=""):
-        self.name, self.data, self.url = name, data, url
+    def __init__(self, name, data, url="", instance=""):
+        self.name, self.data, self.url, self.instance = name, data, url, instance
         self.formats = {f["name"]: f for f in data["formats"]}
         self.by_naming = {}
         for kind, fmt in data["naming"].items():
@@ -389,7 +454,7 @@ class ArrStore:
             data = self.data.get(i["id"])
             if not data:
                 continue
-            ctx = self.contexts[i["id"]] = Context(i["name"] or data["app"], data, base_url(i["url"]))
+            ctx = self.contexts[i["id"]] = Context(i["name"] or data["app"], data, base_url(i["url"]), i["id"])
             for f in data["files"]:
                 parts = re.split(r"[\\/]+", f["path"].lower())
                 self.index.setdefault(parts[-1], []).append((parts, ctx, f))
@@ -415,6 +480,19 @@ class ArrStore:
             media["arr"] = {"ctx": scored[0][1], "file": scored[0][2]}
         else:
             media["arr"] = {"ctx": None, "file": None}
+
+    def labels(self):
+        """Tous les tags connus, même inutilisés."""
+        return {t for c in self.contexts.values()
+                for t in [*c.data.get("labels", []), *(t for f in c.data["files"] for t in f.get("tags", []))]}
+
+    def set_tags(self, instance, result):
+        """Reporte ici des tags modifiés dans Radarr/Sonarr, sans attendre une synchronisation."""
+        data = self.data[instance]
+        for f in data["files"]:
+            if f.get("owner") in result["tags"]:
+                f["tags"] = result["tags"][f["owner"]]
+        data["labels"] = sorted({*data.get("labels", []), *result["created"]})
 
     def renamed(self, media, new_path):
         """Suit un renommage fait ici, en attendant que Radarr rescanne."""
@@ -442,6 +520,22 @@ def tags(media):
     """Tags du film ou de la série dans Radarr/Sonarr."""
     f = (media.get("arr") or {}).get("file")
     return f.get("tags", []) if f else []  # absent des synchronisations antérieures aux tags
+
+
+def targets(medias):
+    """({(instance, fiche): {"slug", "tags", "app"}}, {"unlinked", "old"}) : fiches de ces fichiers, et fichiers sans fiche."""
+    found, left_out = {}, {"unlinked": 0, "old": 0}
+    for m in medias:
+        link = m.get("arr") or {}
+        f = link.get("file")
+        if not f:
+            left_out["unlinked"] += 1
+        elif f.get("owner") is None or not f.get("slug"):   # synchronisation antérieure à cette fonction
+            left_out["old"] += 1
+        else:
+            found[(link["ctx"].instance, f["owner"])] = {"slug": f["slug"], "tags": f.get("tags", []),
+                                                         "app": link["ctx"].data["app"]}
+    return found, left_out
 
 
 def torrent_url(media):

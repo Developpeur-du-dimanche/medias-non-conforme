@@ -1,4 +1,5 @@
 """Radarr / Sonarr : faux serveurs locaux reproduisant l'API v3."""
+import copy
 import json
 import os
 import threading
@@ -16,6 +17,7 @@ from test_app import TMP, make
 from medianc import arr
 from medianc.arrdialog import ArrDialog
 from medianc.fixdialogs import EditDialog
+from medianc.tagdialog import TagDialog
 from medianc.ui import MainWindow, make_app
 from test_fix import TOOLS
 
@@ -130,13 +132,46 @@ class Fake(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def do_PUT(self):
+        self.write("PUT")
+
+    def do_POST(self):
+        self.write("POST")
+
+    def write(self, method):
+        """Reproduit l'éditeur groupé : tout le lot échoue si une fiche manque."""
+        api, name = self.server.api, urlparse(self.path).path.removeprefix("/api/v3/")
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        self.server.writes.append((method, name, body))
+        code, answer = 404, {}
+        if self.headers.get("X-Api-Key") != "cle":
+            code = 401
+        elif self.server.refuse:
+            code, answer = 400, [{"errorMessage": "Dossier racine invalide"}]
+        elif (method, name) == ("POST", "tag"):
+            code, answer = 201, {"id": max(t["id"] for t in api["tag"]) + 1, "label": body["label"]}
+            api["tag"].append(answer)
+        elif method == "PUT" and name in ("movie/editor", "series/editor"):
+            kind = name.split("/")[0]
+            ids = body["movieIds" if kind == "movie" else "seriesIds"]
+            rows = [m for m in api[kind] if m["id"] in ids]
+            code, answer = (202, rows) if len(rows) == len(ids) else (500, {"message": "Expected query to return more rows"})
+            for m in rows if code == 202 else ():
+                tags = set(m.get("tags", []))
+                m["tags"] = sorted(tags | set(body["tags"]) if body["applyTags"] == "add" else tags - set(body["tags"]))
+        data = json.dumps(answer).encode()
+        self.send_response(code)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
     def log_message(self, *_):
         pass
 
 
 def serve(api):
     s = ThreadingHTTPServer(("127.0.0.1", 0), Fake)
-    s.api, s.calls = api, []
+    s.api, s.calls, s.writes, s.refuse = copy.deepcopy(api), [], [], False
     threading.Thread(target=s.serve_forever, daemon=True).start()
     return s, f"http://127.0.0.1:{s.server_port}"
 
@@ -214,6 +249,73 @@ class Arr(unittest.TestCase):
                 arr.Client(url, key, 5).status()
             self.assertIn(text, str(e.exception))
             self.assertNotIn("faux", str(e.exception))
+
+    def edit_tags(self, win, wait):
+        """Filtrer par critère, puis modifier les tags de ce qui est affiché."""
+        self.assertEqual((self.radarr.writes, self.sonarr.writes), ([], []))       # rien n'a été écrit jusqu'ici
+        win.rule_filter.setCurrentIndex(win.rule_filter.findData("custom_formats"))
+        shown = [m for m, _ in win.model.rows]
+        names = lambda d: {d.tree.topLevelItem(i).text(0): d.tree.topLevelItem(i) for i in range(d.tree.topLevelItemCount())}
+        ecart = next(m for m in shown if "Ecart" in m["name"])
+        d = TagDialog(win, win.arr, shown, [ecart], False)
+        rows, total = names(d), len(shown)
+        self.assertEqual({t: (r.text(1), r.checkState(0)) for t, r in rows.items()}, {
+            "4k": (f"1 / {total}", Qt.PartiallyChecked), "anime": (f"1 / {total}", Qt.PartiallyChecked),
+            "enfants": (f"1 / {total}", Qt.PartiallyChecked)})
+        self.assertFalse(d.ok.isEnabled())
+        self.assertIn("toute la série", d.note.text())
+        rows["enfants"].setCheckState(0, Qt.Unchecked)
+        self.assertEqual((rows["enfants"].text(2), d.ok.text()), ("retiré de 1", "Appliquer à 1 fiche(s)"))
+        d.new.setText("Été")
+        d.create()
+        self.assertIn("sans accent", d.error.text())
+        d.new.setText("A-Refaire")
+        d.create()
+        rows = names(d)
+        self.assertEqual((rows["a-refaire"].text(2), rows["a-refaire"].checkState(0)), (f"ajouté à {total}", Qt.Checked))
+        if os.environ.get("SHOT_ARR"):
+            d.show()
+            self.app.processEvents()
+            d.grab().save(os.environ["SHOT_ARR"].replace(".png", "-edit.png"))
+        d.radios[1].setChecked(True)                                    # la sélection seule, puis retour
+        self.assertEqual({i: list(j["items"]) for i, j in d.jobs().items()}, {win.config["arr"][0]["id"]: [2]})
+        d.radios[0].setChecked(True)
+        jobs = d.jobs()
+        self.assertEqual({k for j in jobs.values() for k in j["items"]}, {m["arr"]["file"]["owner"] for m in shown})
+        d.close()
+        gone = next(m for m in self.radarr.api["movie"] if m["title"] == "Scene")
+        self.radarr.api["movie"].remove(gone)                           # supprimé depuis la synchronisation
+        other = next(m for m in self.radarr.api["movie"] if m["title"] == "Lourd")
+        other["titleSlug"] = "999"                                      # même identifiant, autre film
+        with mock.patch("medianc.arr.EDIT", 1):                         # plusieurs lots
+            win.start_tags(jobs)
+            wait()
+        tags = {m["title"]: arr.tags(next(x for x in shown if m["title"] in x["name"])) for m in self.radarr.api["movie"]
+                if any(m["title"] in x["name"] for x in shown)}
+        self.assertEqual((tags["Ecart"], tags["Refait"], tags["Lourd"]), (["4k", "a-refaire"], ["a-refaire"], []))
+        self.assertEqual(other["tags"], [])
+        self.assertEqual(arr.tags(next(m for m in shown if "VFQ Story" in m["name"])), ["a-refaire", "anime"])
+        self.assertEqual({k for _, name, body in self.radarr.writes if name == "movie/editor" for k in body},
+                         {"movieIds", "tags", "applyTags"})             # aucun autre réglage envoyé
+        self.assertEqual([n for m, n, _ in self.radarr.writes if m == "POST"], ["tag"])
+        self.assertIn("a-refaire", [win.tag_filter.list.item(i).data(Qt.UserRole) for i in range(win.tag_filter.list.count())])
+        box = next(w for w in self.app.topLevelWidgets() if w.metaObject().className() == "QMessageBox" and w.isVisible())
+        self.assertIn("2 fiche(s) n'existent plus", box.text())
+        box.close()
+        self.radarr.refuse = True                                       # refus expliqué, état local inchangé
+        first = win.config["arr"][0]["id"]
+        win.start_tags({first: {"items": {2: ecart["arr"]["file"]["slug"]}, "add": [], "remove": ["4k"]}})
+        wait()
+        self.radarr.refuse = False
+        self.assertEqual(arr.tags(ecart), ["4k", "a-refaire"])
+        box = next(w for w in self.app.topLevelWidgets() if w.metaObject().className() == "QMessageBox" and w.isVisible())
+        self.assertIn("Dossier racine invalide", box.text())
+        box.close()
+        self.assertEqual(arr.targets([{"arr": {"ctx": None, "file": {"tags": []}}}, {"arr": None}]),
+                         ({}, {"unlinked": 1, "old": 1}))
+        other["titleSlug"] = "1007"
+        self.radarr.api["movie"].append(gone)
+        win.rule_filter.setCurrentIndex(0)
 
     def torrent_links(self, win, path):
         urls = {Path(p).name.split(" (")[0]: arr.torrent_url(m) for p, m in win.medias.items()}
@@ -374,6 +476,7 @@ class Arr(unittest.TestCase):
             d2.close()
 
         self.torrent_links(win, path)
+        self.edit_tags(win, wait)
 
         # Renommer ici garde le lien avec Radarr et règle l'écart.
         e = EditDialog(win, win.medias[path], win.issues[path], True)

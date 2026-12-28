@@ -62,7 +62,7 @@ VobSub et DVB ne sont pas affichables.
 ## Radarr / Sonarr
 
 **Radarr / Sonarr…** : ajouter une ou plusieurs connexions (adresse + clé API ; Sonarr 4 minimum). La synchronisation
-se fait à l'enregistrement puis après chaque scan, en lecture seule.
+se fait à l'enregistrement puis après chaque scan ; elle ne fait que lire.
 
 - La release est celle de l'historique (prise liée au dernier import du fichier), sinon le nom d'origine (`sceneName`).
   Si Radarr a réenregistré le fichier depuis (renommage, conversion, déplacement), c'est celle du dernier import du
@@ -79,6 +79,10 @@ se fait à l'enregistrement puis après chaque scan, en lecture seule.
   Un score négatif compte comme appliqué.
 - La colonne « Tags » affiche les tags du film ou de la série. Le bouton **Tags** filtre : au moins un des tags
   inclus (✓), et aucun des tags exclus (✕).
+- **Modifier les tags…** ajoute, retire ou crée des tags dans Radarr/Sonarr, sur tous les fichiers affichés (donc
+  filtrés par critère, tag ou recherche) ou sur la sélection. Case cochée : tag partout ; décochée : nulle part ;
+  grisée : inchangé. C'est la seule écriture faite dans Radarr/Sonarr, et elle ne touche que les tags. Un tag de série
+  vaut pour toute la série. Renommer ou supprimer un tag se fait dans Radarr/Sonarr.
 - Les fichiers sont associés par nom puis par dossiers parents : les chemins Docker/NAS peuvent différer.
 - La clé API est enregistrée en clair dans `%LOCALAPPDATA%\MediaNonConforme\config.json`.
 

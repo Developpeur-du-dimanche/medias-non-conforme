@@ -27,6 +27,7 @@ from .library import Library, normalize
 from .probe import find_tool
 from .scanner import ScanThread
 from .subviewer import show_subtitles
+from .tagdialog import TagDialog, TagThread
 from .tagfilter import TagFilter
 
 STYLE = """
@@ -475,7 +476,13 @@ class MainWindow(QMainWindow):
         filters.addWidget(self.ignore_btn)
         filters.addWidget(self.export_btn)
         tl.addLayout(filters)
-        tl.addWidget(self.search)
+        self.tags_btn = QPushButton("Modifier les tags…", toolTip="Ajouter, retirer ou créer des tags Radarr/Sonarr "
+                                    "sur les fichiers affichés ou sélectionnés")
+        self.tags_btn.clicked.connect(lambda: self.edit_tags(len(self.selected_medias()) > 1))
+        search_row = QHBoxLayout()
+        search_row.addWidget(self.search, 1)
+        search_row.addWidget(self.tags_btn)
+        tl.addLayout(search_row)
 
         self.model = ResultModel()
         self.proxy = QSortFilterProxyModel(sortCaseSensitivity=Qt.CaseInsensitive)
@@ -622,6 +629,7 @@ class MainWindow(QMainWindow):
             rows.append((m, issues))
         self.model.set_rows(rows)
         self.table.setColumnHidden(ResultModel.TAGS, not self.arr.contexts)
+        self.tags_btn.setVisible(bool(self.arr.contexts))
         counts = Counter(r for issues in self.issues.values() for r in {i[0] for i in issues})
         for key, row in self.rule_rows.items():
             row.set_count(counts[key])
@@ -716,6 +724,8 @@ class MainWindow(QMainWindow):
         if not self.thread:
             menu.addAction("Corriger…", self.fix_selection)
         self.fill_ignore_menu(menu.addMenu("Ignorer"))
+        if self.arr.contexts and not self.thread:
+            menu.addAction("Modifier les tags…", lambda: self.edit_tags(True))
         menu.addAction("Afficher dans l'Explorateur", lambda: self.reveal(media))
         menu.addAction("Copier le chemin", lambda: QApplication.clipboard().setText(media["path"]))
         page, torrent = arr.page_url(media), arr.torrent_url(media)
@@ -945,6 +955,45 @@ class MainWindow(QMainWindow):
             box.setTextFormat(Qt.PlainText)
             box.open()
 
+    def edit_tags(self, use_selection):
+        shown = [m for m, _ in self.model.rows]
+        if self.thread or not shown:
+            return
+        d = TagDialog(self, self.arr, shown, self.selected_medias(), use_selection)
+        if d.exec():
+            self.start_tags(d.jobs())
+        d.deleteLater()
+
+    def start_tags(self, jobs):
+        if self.thread or not jobs:
+            return
+        self.thread = TagThread(jobs, self.config["arr"], self)
+        self._set_scanning(True)
+        self.status.setText("Modification des tags…")
+        self.thread.progress.connect(lambda t: self.scan_btn.isEnabled() and self.status.setText(t))
+        self.thread.done.connect(self.on_tags_done)
+        self.thread.start()
+
+    def on_tags_done(self, results, errors, stopped):
+        self.thread.wait()
+        self.thread.deleteLater()
+        self.thread = None
+        self._set_scanning(False)
+        for instance, result in results.items():
+            self.arr.set_tags(instance, result)
+        self.arr.save()
+        self.reevaluate()
+        gone = sum(r["gone"] for r in results.values())
+        self.status.setText(f"Tags modifiés sur {sum(len(r['changed']) for r in results.values())} fiche(s)"
+                            + (" (interrompu)" if stopped else ""))
+        notes = list(errors)
+        if gone:
+            notes.append(f"{gone} fiche(s) n'existent plus dans Radarr/Sonarr : relancez un scan.")
+        if notes:
+            box = QMessageBox(QMessageBox.Warning, "Tags", "\n".join([self.status.text(), "", *notes]), QMessageBox.Ok, self)
+            box.setTextFormat(Qt.PlainText)
+            box.open()
+
     def arr_html(self, media):
         """Release d'origine et explication des écarts, pour le panneau de détails."""
         link, e = media.get("arr"), report.escape
@@ -986,6 +1035,7 @@ class MainWindow(QMainWindow):
         n = len(self.table.selectionModel().selectedRows())
         self.fix_btn.setText(f"Corriger ({n})…" if n > 1 else "Corriger…")
         self.fix_btn.setEnabled(n > 0 and not self.thread)
+        self.tags_btn.setEnabled(self.model.rowCount() > 0 and not self.thread)
         self.ignore_btn.setEnabled(any(self.issues.get(m["path"]) or self.hidden.get(m["path"])
                                        for m in self.selected_medias()))
 
