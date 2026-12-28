@@ -108,6 +108,8 @@ Sélectionner un ou plusieurs fichiers puis **Corriger…**. Rien n'est écrit a
   médiathèque. Le lien est rompu, l'autre fichier (torrent) reste intact. Une case permet de les ignorer.
 - Partage réseau (Samba…) : les hardlinks y sont souvent invisibles. Par défaut, toute modification de piste passe
   donc par une copie. Décocher la case si les fichiers ne sont pas liés : la modification est alors immédiate.
+- Pendant une correction, **Corriger…** reste utilisable : la suivante attend son tour. Le bouton « N en attente », en
+  bas, permet d'en retirer. **Arrêter** interrompt la correction en cours et vide la file.
 - Historique : `%LOCALAPPDATA%\MediaNonConforme\corrections.jsonl`.
 
 Extensions analysées : voir `MEDIA_EXTS` dans `medianc/probe.py`.

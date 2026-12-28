@@ -377,6 +377,7 @@ class MainWindow(QMainWindow):
         self.medias, self.issues, self.hidden = {}, {}, {}   # chemin -> média / problèmes / problèmes ignorés
         self.loaded_scope = None
         self.active, self.thread, self.last_scan = [], None, None
+        self.fix_queue, self.fix_total = [], None   # corrections en attente ; bilan depuis le début de la file
         self._build()
         self._restore_filters()
         self.eval_timer = QTimer(self, singleShot=True, interval=300)
@@ -548,9 +549,14 @@ class MainWindow(QMainWindow):
         self.status = QLabel()
         self.changes_btn = QPushButton("Voir les supprimés et erreurs", visible=False)
         self.changes_btn.clicked.connect(self.show_changes)
+        self.queue_btn = QPushButton(visible=False, toolTip="Corrections en attente : cliquer pour en retirer")
+        queue_menu = QMenu(self)
+        queue_menu.aboutToShow.connect(lambda: self.fill_queue_menu(queue_menu))
+        self.queue_btn.setMenu(queue_menu)
         self.progress = QProgressBar(textVisible=False, visible=False)
         foot.addWidget(self.status, 1)
         foot.addWidget(self.changes_btn)
+        foot.addWidget(self.queue_btn)
         foot.addWidget(self.progress, 1)
         root.addLayout(foot)
 
@@ -752,7 +758,7 @@ class MainWindow(QMainWindow):
         if not media:
             return
         menu = QMenu(self)
-        if not self.thread:
+        if self.can_fix():
             menu.addAction("Corriger…", self.fix_selection)
         self.fill_ignore_menu(menu.addMenu("Ignorer"))
         if self.arr.contexts and not self.thread:
@@ -865,6 +871,9 @@ class MainWindow(QMainWindow):
 
     def toggle_scan(self):
         if self.thread:
+            if self.fixing():
+                self.fix_total["cancelled"] += sum(len(b["jobs"]) for b in self.fix_queue)
+                self.unqueue(list(self.fix_queue))
             self.thread.requestInterruption()
             self.scan_btn.setEnabled(False)
             self.status.setText("Arrêt en cours…")
@@ -1069,14 +1078,32 @@ class MainWindow(QMainWindow):
     def update_fix_button(self):
         n = len(self.table.selectionModel().selectedRows())
         self.fix_btn.setText(f"Corriger ({n})…" if n > 1 else "Corriger…")
-        self.fix_btn.setEnabled(n > 0 and not self.thread)
+        self.fix_btn.setEnabled(n > 0 and self.can_fix())
         self.tags_btn.setEnabled(self.model.rowCount() > 0 and not self.thread)
         self.ignore_btn.setEnabled(any(self.issues.get(m["path"]) or self.hidden.get(m["path"])
                                        for m in self.selected_medias()))
 
+    def fixing(self):
+        return isinstance(self.thread, fixer.FixThread)
+
+    def can_fix(self):
+        """Pendant une correction, les suivantes attendent leur tour ; un scan, lui, doit être fini."""
+        return not self.thread or self.fixing()
+
+    def fix_pending(self):
+        """Fichiers en cours ou en attente : leur nom et leurs pistes vont changer."""
+        running = self.thread.jobs if self.fixing() else []
+        return {m["path"] for jobs in (running, *(b["jobs"] for b in self.fix_queue)) for m, _ in jobs}
+
     def fix_selection(self):
         medias = self.selected_medias()
-        if self.thread or not medias:
+        if not self.can_fix() or not medias:
+            return
+        pending = self.fix_pending()
+        busy = sum(m["path"] in pending for m in medias)
+        medias = [m for m in medias if m["path"] not in pending]
+        if not medias:
+            QMessageBox.information(self, "Déjà prévu", "Une correction est déjà en cours ou en attente pour cette sélection.")
             return
         tools = {k: find_tool(k) for k in ("ffprobe", "mkvmerge", "mkvpropedit")}
         if not tools["ffprobe"]:
@@ -1088,21 +1115,55 @@ class MainWindow(QMainWindow):
         else:
             texts = self.config["rules"]["builtin"]["name_contains"]["params"]["texts"]
             dialog = BatchFixDialog(self, medias, texts, mkv_ok)
+            if busy:
+                dialog.note += f" {busy} fichier(s) déjà en cours ou en attente, laissés de côté."
+                dialog.update_preview()
         if dialog.exec():
             self.start_fix(dialog.jobs(), tools, dialog.keep_backup(), dialog.skip_hardlinks())
 
     def start_fix(self, jobs, tools, keep_backup, skip_hardlinks):
+        """Lance ces corrections, ou les met en attente si d'autres sont en cours."""
         if not jobs:
             return
-        self.last_fix, self.fix_started = None, time.monotonic()
-        self.thread = fixer.FixThread(jobs, tools, keep_backup, skip_hardlinks, self.db_path,
-                                      str(self.dir / "corrections.jsonl"), self,
-                                      _FixDialog.network_copy)
+        self.fix_queue.append({"jobs": jobs, "tools": tools, "keep_backup": keep_backup,
+                               "skip_hardlinks": skip_hardlinks, "network_copy": _FixDialog.network_copy})
+        if self.thread:
+            self.update_queue()
+        else:
+            self.fix_total = {"ok": 0, "skipped": [], "errors": [], "renamed": [], "unlinked": 0, "fatal": "", "cancelled": 0}
+            self.last_fix = None
+            self._next_fix()
+
+    def _next_fix(self):
+        batch = self.fix_queue.pop(0)
+        self.update_queue()
+        self.fix_started = time.monotonic()
+        self.thread = fixer.FixThread(batch["jobs"], batch["tools"], batch["keep_backup"], batch["skip_hardlinks"],
+                                      self.db_path, str(self.dir / "corrections.jsonl"), self, batch["network_copy"])
         self.save_config()
         self._set_scanning(True)
         self.thread.progress.connect(self.on_fix_progress)
         self.thread.done.connect(self.on_fix_done)
         self.thread.start()
+
+    def update_queue(self):
+        n = sum(len(b["jobs"]) for b in self.fix_queue)
+        self.queue_btn.setText(f"{n} en attente")
+        self.queue_btn.setVisible(n > 0)
+
+    def unqueue(self, batches):
+        self.fix_queue = [b for b in self.fix_queue if not any(b is x for x in batches)]
+        self.update_queue()
+
+    def fill_queue_menu(self, menu):
+        menu.clear()
+        for b in self.fix_queue:
+            first, n = b["jobs"][0][0]["name"], len(b["jobs"])
+            text = first if n == 1 else f"{n} fichiers ({first}…)"
+            menu.addAction("Retirer : " + text.replace("&", "&&"), lambda b=b: self.unqueue([b]))
+        if len(self.fix_queue) > 1:
+            menu.addSeparator()
+            menu.addAction("Tout retirer", lambda: self.unqueue(list(self.fix_queue)))
 
     def on_fix_progress(self, i, total, name, step, overall):
         self.progress.setRange(0, 1000)
@@ -1125,9 +1186,16 @@ class MainWindow(QMainWindow):
             self.arr.save()
             self.arr.configure(self.config["arr"])
         self.load_library(force=True)
-        self.last_fix = result
+        for k in ("ok", "skipped", "errors", "renamed", "unlinked"):
+            self.fix_total[k] += result[k]
+        self.fix_total["fatal"] = "\n".join(x for x in (self.fix_total["fatal"], result["fatal"]) if x)
+        if self.fix_queue:      # le bilan est donné une seule fois, à la fin de la file
+            self._next_fix()
+            return
+        self.last_fix = result = self.fix_total
         self.status.setText(f"{result['ok']} fichier(s) corrigé(s), {len(result['skipped'])} ignoré(s), "
                             f"{len(result['errors'])} en erreur"
+                            + (f", {result['cancelled']} en attente annulé(s)" if result["cancelled"] else "")
                             + (f", {result['unlinked']} hardlink(s) rompu(s)" if result["unlinked"] else ""))
         problems = result["errors"] + result["skipped"]
         if result["fatal"] or problems:
@@ -1165,6 +1233,13 @@ class MainWindow(QMainWindow):
         tmp.replace(self.config_path)
 
     def closeEvent(self, event):
+        waiting = sum(len(b["jobs"]) for b in self.fix_queue)
+        if waiting and QMessageBox.question(
+                self, "Quitter", f"{waiting} correction(s) en attente seront abandonnées, et celle en cours interrompue. "
+                "Quitter ?") != QMessageBox.Yes:
+            event.ignore()
+            return
+        self.unqueue(list(self.fix_queue))
         if self.thread:
             self.thread.requestInterruption()
             self.thread.wait()

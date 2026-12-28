@@ -5,6 +5,7 @@ import sys
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from test_app import TMP, make
 from test_subs import pgs
@@ -14,6 +15,7 @@ from medianc.probe import find_tool
 from medianc.subviewer import SubtitleDialog
 from medianc.ui import MainWindow, make_app, remaining
 from PySide6.QtCore import Qt
+from PySide6.QtWidgets import QMenu, QMessageBox
 
 TOOLS = {k: find_tool(k) for k in ("ffprobe", "mkvmerge", "mkvpropedit")}
 
@@ -390,6 +392,63 @@ class Fix(unittest.TestCase):
         self.assertEqual((code, out, sorted(set(steps))), (0, "Disque plein", [0.1, 0.6]))
         with self.assertRaises(fixer.Skipped):
             fixer._run([sys.executable, "-c", "import time; time.sleep(30)"], lambda: True)
+
+    def test_queue(self):
+        names = ["1.mkv", "2.mkv", "3.mkv", "4.mkv"]
+        for n in names:
+            make(self.root / n, [("und", "0", "")])
+        self.open()
+        win = self.win
+        lang = lambda n, code: [(self.media(n), {"name": n.replace(".mkv", "b.mkv"), "edits": {("audio", 1): {"lang": code}},
+                                                 "remove": set(), "add": []})]
+        go = lambda n, code: win.start_fix(lang(n, code), TOOLS, True, False)
+
+        def menu():
+            m = QMenu()
+            win.fill_queue_menu(m)
+            return m, {a.text(): a for a in m.actions()}
+        win.view_filter.setCurrentIndex(win.view_filter.findData("all"))
+        go("1.mkv", "fr")
+        self.assertTrue(win.queue_btn.isHidden())
+        go("2.mkv", "en")
+        go("3.mkv", "de")
+        go("4.mkv", "es")
+        self.assertEqual((win.queue_btn.text(), win.queue_btn.isHidden()), ("3 en attente", False))
+        self.assertEqual({Path(p).name for p in win.fix_pending()}, set(names))
+        win.table.selectRow(0)
+        self.assertTrue(win.fix_btn.isEnabled())                 # utilisable pendant la correction
+        with mock.patch("medianc.ui.QMessageBox.information") as info, mock.patch("medianc.ui.EditDialog") as dialog:
+            win.fix_selection()                                  # même fichier : refusé
+        self.assertEqual((info.call_count, dialog.call_count), (1, 0))
+        _m, actions = menu()
+        actions["Retirer : 3.mkv"].trigger()
+        self.assertEqual(win.queue_btn.text(), "2 en attente")
+        self.wait()
+        r = win.last_fix
+        self.assertEqual((r["ok"], r["errors"], r["cancelled"], len(r["renamed"])), (3, [], 0, 3))
+        self.assertEqual({p.name for p in self.root.iterdir()}, {"1b.mkv", "2b.mkv", "3.mkv", "4b.mkv"})
+        self.assertEqual([self.media(n)["tracks"][1]["lang"] for n in ("1b.mkv", "2b.mkv", "4b.mkv")], ["fr", "en", "es"])
+        self.assertTrue(win.queue_btn.isHidden())
+        # Une erreur n'arrête pas la file, et le bilan est cumulé.
+        (self.root / "1b.mkv").write_bytes(b"change")
+        go("1b.mkv", "it")
+        go("2b.mkv", "it")
+        self.wait()
+        self.assertEqual((win.last_fix["ok"], len(win.last_fix["errors"])), (1, 1))
+        # Arrêter vide la file ; fermer demande confirmation.
+        go("3.mkv", "it")
+        go("4b.mkv", "it")
+        with mock.patch("medianc.ui.QMessageBox.question", return_value=QMessageBox.No):
+            self.assertFalse(win.close())
+        self.assertEqual(len(win.fix_queue), 1)
+        win.toggle_scan()
+        self.wait()
+        self.assertEqual((win.last_fix["cancelled"], win.fix_queue), (1, []))
+        self.assertIn("1 en attente annulé", win.status.text())
+        self.assertTrue((self.root / "4b.mkv").exists())
+        for w in self.app.topLevelWidgets():
+            if w.metaObject().className() == "QMessageBox":
+                w.close()
 
     def test_remaining(self):
         self.assertEqual(remaining(1, 0.5), "")
