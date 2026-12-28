@@ -1,10 +1,8 @@
-import copy
 import json
 import os
 import subprocess
 import sys
 import time
-import uuid
 from collections import Counter
 from pathlib import Path
 
@@ -17,7 +15,7 @@ from PySide6.QtWidgets import (
     QProgressBar, QPushButton, QScrollArea, QSplitter, QTableView, QTableWidget, QTableWidgetItem,
     QTextBrowser, QToolButton, QVBoxLayout, QWidget)
 
-from . import arr, fixer, languages, report, rules
+from . import arr, fixer, fixrules, languages, report, rules
 from .arrdialog import ArrDialog, SyncThread
 from .audioplayer import listen
 from .fixdialogs import BatchFixDialog, EditDialog, _FixDialog
@@ -25,6 +23,7 @@ from .ignored import IgnoreStore
 from .langedit import LangCompleter
 from .library import Library, normalize
 from .probe import find_tool
+from .ruledialog import ConditionRow, CustomRuleDialog, FixRulesDialog
 from .scanner import ScanThread
 from .subviewer import show_subtitles
 from .tagdialog import TagDialog, TagThread
@@ -67,7 +66,7 @@ def data_dir():
 
 def load_config(path):
     config = {"root": "", "recursive": True, "network_copy": True, "arr": [], "filters": {},
-              "rules": rules.default_config()}
+              "fix_rules": fixrules.examples(), "rules": rules.default_config()}
     try:
         saved = json.loads(path.read_text("utf-8"))
         config["root"] = str(saved.get("root", ""))
@@ -88,6 +87,8 @@ def load_config(path):
         for r in saved["rules"]["custom"]:
             if not any(rules.validate_condition(r["scope"], c) for c in r["conditions"]):
                 config["rules"]["custom"].append(r)
+        if "fix_rules" in saved:
+            config["fix_rules"] = [r for r in saved["fix_rules"] if not fixrules.problem(r)]
     except FileNotFoundError:
         pass
     except (ValueError, KeyError, TypeError, AttributeError):
@@ -228,138 +229,6 @@ class RuleRow(QFrame):
         self.count.setText(str(n) if n else "")
 
 
-class ConditionRow(QWidget):
-    remove = Signal(object)
-
-    def __init__(self, scope, cond=None):
-        super().__init__()
-        lay = QHBoxLayout(self)
-        lay.setContentsMargins(0, 0, 0, 0)
-        self.field, self.op = QComboBox(), QComboBox()
-        self.value = QLineEdit(placeholderText="Valeur")
-        delete = QToolButton(text="✕", toolTip="Retirer la condition", autoRaise=True)
-        delete.clicked.connect(lambda: self.remove.emit(self))
-        for w, stretch in ((self.field, 2), (self.op, 2), (self.value, 3), (delete, 0)):
-            lay.addWidget(w, stretch)
-        self.field.currentIndexChanged.connect(self._fill_ops)
-        self.op.currentIndexChanged.connect(self._op_changed)
-        self.set_scope(scope)
-        if cond:
-            self.field.setCurrentIndex(self.field.findData(cond["field"]))
-            self.op.setCurrentIndex(self.op.findData(cond["op"]))
-            self.value.setText(cond["value"])
-
-    def _is_lang(self):
-        return self.field.currentData() == "lang" and self.op.currentData() in ("eq", "ne")
-
-    def _op_changed(self):
-        self.value.setEnabled(self.op.currentData() not in rules.NO_VALUE_OPS)
-        if self._is_lang() and not self.value.completer():
-            LangCompleter(self.value)
-        elif not self._is_lang() and self.value.completer():
-            self.value.completer().deleteLater()
-            self.value.setCompleter(None)
-
-    def problem(self):
-        """Erreur de langue ; les autres sont vues par rules.validate_condition."""
-        return languages.input_error(self.value.text()) if self._is_lang() else ""
-
-    def set_scope(self, scope):
-        self.scope = scope
-        keep = self.field.currentData()
-        self.field.blockSignals(True)
-        self.field.clear()
-        for key, (label, _, _) in rules.FIELDS[scope].items():
-            self.field.addItem(label, key)
-        self.field.setCurrentIndex(max(0, self.field.findData(keep)))
-        self.field.blockSignals(False)
-        self._fill_ops()
-
-    def _fill_ops(self):
-        key = self.field.currentData()
-        keep = self.op.currentData()
-        self.op.clear()
-        for op, label in rules.OPS[rules.FIELDS[self.scope][key][1]].items():
-            self.op.addItem(label, op)
-        self.op.setCurrentIndex(max(0, self.op.findData(keep)))
-        self.value.setPlaceholderText({
-            "flags": "ex. " + ", ".join(list(rules.FLAGS.values())[:3]),
-            "lang": "ex. fr, en, fr-CA", "codec": "ex. hevc, eac3, subrip", "ext": "ex. mkv",
-        }.get(key, "Valeur"))
-
-    def get(self):
-        value = languages.resolve(self.value.text()) if self._is_lang() else self.value.text()
-        return {"field": self.field.currentData(), "op": self.op.currentData(), "value": value}
-
-
-class CustomRuleDialog(QDialog):
-    def __init__(self, parent, rule=None):
-        super().__init__(parent)
-        self.setWindowTitle("Modifier le critère" if rule else "Nouveau critère")
-        self.setMinimumWidth(660)
-        self.rule = copy.deepcopy(rule) if rule else {
-            "id": uuid.uuid4().hex, "label": "", "enabled": True, "scope": "file",
-            "match": "all", "conditions": [{"field": "name", "op": "contains", "value": ""}]}
-        lay = QVBoxLayout(self)
-        self.label = QLineEdit(self.rule["label"], placeholderText="Nom du critère, ex. « Audio DTS stéréo »")
-        lay.addWidget(self.label)
-        line = QHBoxLayout()
-        self.scope, self.match = QComboBox(), QComboBox()
-        for k, v in rules.SCOPES.items():
-            self.scope.addItem(v, k)
-        self.match.addItem("toutes les conditions", "all")
-        self.match.addItem("au moins une condition", "any")
-        self.scope.setCurrentIndex(self.scope.findData(self.rule["scope"]))
-        self.match.setCurrentIndex(self.match.findData(self.rule["match"]))
-        for w in (QLabel("Signaler si"), self.scope, QLabel("remplit"), self.match):
-            line.addWidget(w)
-        line.addStretch()
-        lay.addLayout(line)
-        self.rows, self.conds = [], QVBoxLayout()
-        lay.addLayout(self.conds)
-        for c in self.rule["conditions"]:
-            self._add(c)
-        add = QPushButton("+ Condition", autoDefault=False)
-        add.clicked.connect(lambda: self._add())
-        lay.addWidget(add, 0, Qt.AlignLeft)
-        self.error = QLabel(wordWrap=True)
-        self.error.setStyleSheet("color:#e0655f")
-        lay.addWidget(self.error)
-        lay.addStretch()
-        buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
-        buttons.button(QDialogButtonBox.Save).setText("Enregistrer")
-        buttons.button(QDialogButtonBox.Cancel).setText("Annuler")
-        buttons.accepted.connect(self.accept)
-        buttons.rejected.connect(self.reject)
-        lay.addWidget(buttons)
-        self.scope.currentIndexChanged.connect(
-            lambda: [r.set_scope(self.scope.currentData()) for r in self.rows])
-
-    def _add(self, cond=None):
-        row = ConditionRow(self.scope.currentData(), cond)
-        row.remove.connect(self._remove)
-        self.rows.append(row)
-        self.conds.addWidget(row)
-
-    def _remove(self, row):
-        if len(self.rows) > 1:
-            self.rows.remove(row)
-            row.deleteLater()
-
-    def accept(self):
-        scope, conds = self.scope.currentData(), [r.get() for r in self.rows]
-        for row, c in zip(self.rows, conds):
-            if row._is_lang():
-                row.value.setText(c["value"])
-            problem = rules.validate_condition(scope, c) or row.problem()
-            if problem:
-                self.error.setText(problem)
-                return
-        self.rule.update(scope=scope, match=self.match.currentData(), conditions=conds)
-        self.rule["label"] = self.label.text().strip() or rules.describe_custom(self.rule)
-        super().accept()
-
-
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -430,6 +299,9 @@ class MainWindow(QMainWindow):
         add = QPushButton("+ Critère personnalisé")
         add.clicked.connect(self.add_custom)
         ll.addWidget(add)
+        fix_rules = QPushButton("Règles de correction…", toolTip="Corrections proposées automatiquement par « Corriger… »")
+        fix_rules.clicked.connect(self.edit_fix_rules)
+        ll.addWidget(fix_rules)
         split.addWidget(left)
 
         self.rule_rows = {}
@@ -599,6 +471,10 @@ class MainWindow(QMainWindow):
             self._add_custom_row(d.rule)
             self.rules_changed()
 
+    def edit_fix_rules(self):
+        if FixRulesDialog(self, self.config["fix_rules"]).exec():
+            self.save_config()
+
     def edit_custom(self, rid):
         custom = self.config["rules"]["custom"]
         i = next(i for i, r in enumerate(custom) if r["id"] == rid)
@@ -732,7 +608,7 @@ class MainWindow(QMainWindow):
         self.tracks.setRowCount(len(media["tracks"]))
         for r, t in enumerate(media["tracks"]):
             extra = (f"{t['width']}×{t['height']}" if t["type"] == "video"
-                     else rules.audio_text(t) if t["type"] == "audio" else "")
+                     else rules.audio_text(t) if t["type"] == "audio" else rules.lines_text(t))
             values = (rules.KIND_LABEL[t["type"]], t["n"], rules.norm_lang(t["lang"]) or "—",
                       t["title"], t["codec"], rules.flags_text(t), extra)
             for c, v in enumerate(values):
@@ -1111,14 +987,17 @@ class MainWindow(QMainWindow):
             return
         mkv_ok = bool(tools["mkvmerge"] and tools["mkvpropedit"])
         if len(medias) == 1:
-            dialog = EditDialog(self, medias[0], self.issues.get(medias[0]["path"], []), mkv_ok)
+            dialog = EditDialog(self, medias[0], self.issues.get(medias[0]["path"], []), mkv_ok,
+                                self.config["fix_rules"])
         else:
             texts = self.config["rules"]["builtin"]["name_contains"]["params"]["texts"]
-            dialog = BatchFixDialog(self, medias, texts, mkv_ok)
+            dialog = BatchFixDialog(self, medias, texts, mkv_ok, self.config["fix_rules"])
             if busy:
                 dialog.note += f" {busy} fichier(s) déjà en cours ou en attente, laissés de côté."
                 dialog.update_preview()
-        if dialog.exec():
+        accepted = dialog.exec()
+        self.save_config()      # les règles ont pu être modifiées depuis la fenêtre
+        if accepted:
             self.start_fix(dialog.jobs(), tools, dialog.keep_backup(), dialog.skip_hardlinks())
 
     def start_fix(self, jobs, tools, keep_backup, skip_hardlinks):

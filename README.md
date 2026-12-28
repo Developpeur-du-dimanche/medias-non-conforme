@@ -112,6 +112,23 @@ Sélectionner un ou plusieurs fichiers puis **Corriger…**. Rien n'est écrit a
   bas, permet d'en retirer. **Arrêter** interrompt la correction en cours et vide la file.
 - Historique : `%LOCALAPPDATA%\MediaNonConforme\corrections.jsonl`.
 
+### Règles de correction
+
+Bouton **Règles de correction…** (sous les critères) ou **Gérer les règles…** dans la fenêtre de correction. Une règle
+s'écrit « si une piste remplit ces conditions, alors faire ceci ».
+
+- **Corriger…** applique les règles cochées et préremplit la fenêtre ; les cases proposées sont surlignées. On peut
+  décocher une règle pour ce fichier ou changer n'importe quelle case : une saisie à la main l'emporte sur les règles.
+- Conditions : titre, langue, codec, flags, canaux, nombre de lignes d'un sous-titre (ou % de la plus longue de même
+  langue), nombre de pistes de même langue et rang parmi elles.
+- Actions : langue, titre (`{langue}`, `{code}`, `{codec}`, `{canaux}`, `{lignes}`, `{titre}` sont remplacés), texte à
+  retirer du titre, flags, seule piste par défaut, suppression. La dernière piste audio n'est jamais supprimée.
+- Les règles s'appliquent de haut en bas, chacune sur le résultat des précédentes. Des exemples désactivés sont fournis.
+- Le nombre de lignes vient des statistiques de mkvmerge. Il est lu à l'ouverture pour les fichiers déjà scannés ; s'il
+  manque dans le fichier, **Compter les lignes** le calcule en lisant tout le fichier (un fichier à la fois).
+  Il est approximatif pour les PGS. Dans un critère personnalisé, il faut d'abord « Tout relire ».
+- Le titre des pistes d'un MP4 n'est pas lu : une règle sur le titre l'y croit vide.
+
 Extensions analysées : voir `MEDIA_EXTS` dans `medianc/probe.py`.
 
 ## Ajouter un critère intégré

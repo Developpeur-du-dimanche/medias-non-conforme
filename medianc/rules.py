@@ -30,6 +30,12 @@ def audio_text(t):
     return f"{text} · {rate} kb/s" if rate else text
 
 
+def lines_text(t):
+    """« 1204 lignes », ou '' si le nombre est inconnu."""
+    n = t.get("lines")   # absent des fichiers lus avant son ajout
+    return "" if n is None else f"{n} ligne{'s' * (n > 1)}"
+
+
 def flags_text(t):
     return ", ".join(FLAGS[f] for f in t["flags"])
 
@@ -244,6 +250,12 @@ _TRACK_FIELDS = {
     "codec": ("Codec", "text", lambda t: t["codec"]),
     "flags": ("Flags", "text", flags_text),
 }
+# Comparaison avec les autres pistes du même type : valeurs calculées par with_siblings().
+_SIBLING_FIELDS = {
+    "same": ("Pistes de même langue", "num", lambda t: t["same"]),
+    "same_base": ("Pistes de même langue (toutes régions)", "num", lambda t: t["same_base"]),
+    "rank": ("Rang parmi celles de même langue", "num", lambda t: t["rank"]),
+}
 FIELDS = {
     "file": {
         "name": ("Nom du fichier", "text", lambda m: m["name"]),
@@ -257,8 +269,12 @@ FIELDS = {
         "nb_sub": ("Nombre de sous-titres", "num", lambda m: len(tracks(m, "subtitle"))),
         "nb_video": ("Nombre de vidéos", "num", lambda m: len(tracks(m, "video"))),
     },
-    "audio": {**_TRACK_FIELDS, "channels": ("Canaux", "num", lambda t: t["channels"])},
-    "subtitle": dict(_TRACK_FIELDS),
+    "audio": {**_TRACK_FIELDS, "channels": ("Canaux", "num", lambda t: t["channels"]), **_SIBLING_FIELDS},
+    "subtitle": {**_TRACK_FIELDS,
+                 "lines": ("Nombre de lignes", "num", lambda t: t.get("lines")),
+                 "lines_pct": ("Lignes, en % de la plus longue de même langue", "num", lambda t: t["lines_pct"]),
+                 **_SIBLING_FIELDS},
+    "track": {**_TRACK_FIELDS, **_SIBLING_FIELDS},   # audio ou sous-titre : règles de correction seulement
     "video": {**_TRACK_FIELDS,
               "width": ("Largeur (px)", "num", lambda t: t["width"]),
               "height": ("Hauteur (px)", "num", lambda t: t["height"])},
@@ -270,6 +286,21 @@ OPS = {
     "num": {"eq": "=", "ne": "≠", "lt": "<", "le": "≤", "gt": ">", "ge": "≥"},
 }
 NO_VALUE_OPS = {"empty", "not_empty"}
+
+
+def with_siblings(group):
+    """Copies de ces pistes (toutes du même type), complétées de leur place parmi celles de même langue."""
+    langs = [norm_lang(t["lang"]) for t in group]
+    out = []
+    for i, (t, lang) in enumerate(zip(group, langs)):
+        base = lang.split("-")[0]
+        same = [j for j, x in enumerate(langs) if x == lang] if lang else [i]   # sans langue : rien à comparer
+        family = [j for j, x in enumerate(langs) if x.split("-")[0] == base] if lang else [i]
+        counts = [group[j]["lines"] for j in family if group[j].get("lines") is not None]
+        known = t.get("lines") is not None and len(counts) > 1 and max(counts) > 0
+        out.append({**t, "same": len(same), "same_base": len(family), "rank": same.index(i) + 1,
+                    "lines_pct": 100 * t["lines"] / max(counts) if known else None})
+    return out
 
 
 def _num(text):
@@ -299,6 +330,8 @@ def validate_condition(scope, c):
 def _test(scope, c, obj):
     _, kind, getter = FIELDS[scope][c["field"]]
     have, op, want = getter(obj), c["op"], c["value"]
+    if have is None:
+        return False    # valeur inconnue : aucune condition n'est remplie
     if kind == "num":
         a, b = round(float(have), 3), _num(want)
         return {"eq": a == b, "ne": a != b, "lt": a < b, "le": a <= b, "gt": a > b, "ge": a >= b}[op]
@@ -314,14 +347,23 @@ def _test(scope, c, obj):
     return (fold(want) in fold(have)) == (op == "contains")
 
 
-def describe_custom(rule):
+def matches(rule, obj):
+    combine = all if rule["match"] == "all" else any
+    return combine(_test(rule["scope"], c, obj) for c in rule["conditions"])
+
+
+def describe_conditions(rule):
     link = " ET " if rule["match"] == "all" else " OU "
     parts = []
     for c in rule["conditions"]:
         label, kind, _ = FIELDS[rule["scope"]][c["field"]]
         value = "" if c["op"] in NO_VALUE_OPS else f" {c['value']}"
         parts.append(f"{label} {OPS[kind][c['op']]}{value}")
-    return f"{SCOPES[rule['scope']]} : " + link.join(parts)
+    return link.join(parts)
+
+
+def describe_custom(rule):
+    return f"{SCOPES[rule['scope']]} : {describe_conditions(rule)}"
 
 
 def check_custom(rule, m):
@@ -329,12 +371,9 @@ def check_custom(rule, m):
     if m["error"] and (rule["scope"] != "file" or
                        any(c["field"] not in ("name", "folder", "ext", "size") for c in rule["conditions"])):
         return []
-    combine = all if rule["match"] == "all" else any
-    scope = rule["scope"]
-    ok = lambda obj: combine(_test(scope, c, obj) for c in rule["conditions"])
-    if scope == "file":
-        return [describe_custom(rule)] if ok(m) else []
-    return [describe(t) for t in tracks(m, scope) if ok(t)]
+    if rule["scope"] == "file":
+        return [describe_custom(rule)] if matches(rule, m) else []
+    return [describe(t) for t in with_siblings(tracks(m, rule["scope"])) if matches(rule, t)]
 
 
 # --- Évaluation --------------------------------------------------------------
