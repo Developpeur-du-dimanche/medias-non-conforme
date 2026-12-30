@@ -4,6 +4,7 @@ import subprocess
 import sys
 import time
 from collections import Counter
+from datetime import datetime
 from pathlib import Path
 
 from PySide6.QtCore import (QAbstractTableModel, QModelIndex, QSortFilterProxyModel, QStandardPaths,
@@ -21,7 +22,8 @@ from .audioplayer import listen
 from .fixdialogs import BatchFixDialog, EditDialog, _FixDialog
 from .ignored import IgnoreStore
 from .langedit import LangCompleter
-from .library import Library, normalize
+from .library import Library, in_scope, normalize
+from .librarydialog import LibrariesDialog, date_text, find, new_library, scopes
 from .probe import find_tool
 from .renamedialog import RenameDialog, RenameThread
 from .ruledialog import ConditionRow, CustomRuleDialog, FixRulesDialog
@@ -58,6 +60,10 @@ QProgressBar::chunk { background: #5b9dd9; border-radius: 3px; }
 """
 
 
+ALL, MANAGE = "*", "?"      # entrées spéciales de la liste des bibliothèques (interdites dans un chemin)
+PATH_HINT = "Dossier à analyser (saisir, parcourir ou glisser-déposer)"
+
+
 def data_dir():
     base = os.environ.get("MEDIANC_DATA") or os.path.join(
         QStandardPaths.writableLocation(QStandardPaths.GenericDataLocation), "MediaNonConforme")
@@ -67,12 +73,18 @@ def data_dir():
 
 def load_config(path):
     config = {"root": "", "recursive": True, "network_copy": True, "arr": [], "filters": {},
+              "libraries": [], "all": False,
               "fix_rules": fixrules.examples(), "batch": {}, "rules": rules.default_config()}
     try:
         saved = json.loads(path.read_text("utf-8"))
         config["root"] = str(saved.get("root", ""))
         config["recursive"] = bool(saved.get("recursive", True))
         config["network_copy"] = bool(saved.get("network_copy", True))
+        # Avant les bibliothèques, seul le dernier dossier était retenu.
+        old_root = [new_library([], normalize(config["root"]), config["recursive"])] if config["root"] else []
+        config["libraries"] = [{"name": str(x["name"]), "path": str(x["path"]), "recursive": bool(x["recursive"]),
+                                "scanned": str(x["scanned"])} for x in saved["libraries"]] if "libraries" in saved else old_root
+        config["all"] = bool(saved.get("all", False)) and bool(config["libraries"])
         config["batch"] = {str(k): [bool(on), str(text)] for k, (on, text) in saved.get("batch", {}).items()}
         filters = saved.get("filters", {})
         config["filters"] = {
@@ -266,9 +278,13 @@ class MainWindow(QMainWindow):
         root.setContentsMargins(14, 12, 14, 10)
 
         bar = QHBoxLayout()
+        self.library_box = QComboBox(sizeAdjustPolicy=QComboBox.AdjustToMinimumContentsLengthWithIcon,
+                                     minimumContentsLength=20, toolTip="Bibliothèque affichée, sans rescanner")
+        self.library_box.activated.connect(self.choose_library)
+        bar.addWidget(self.library_box)
         self.path = QLineEdit(self.config["root"],
-                              placeholderText="Dossier à analyser (saisir, parcourir ou glisser-déposer)")
-        self.path.returnPressed.connect(self.toggle_scan)
+                              placeholderText=PATH_HINT)
+        self.path.returnPressed.connect(self.open_path)
         self.path.editingFinished.connect(self.load_library)
         browse = QPushButton("Parcourir…")
         browse.clicked.connect(self.browse)
@@ -584,7 +600,8 @@ class MainWindow(QMainWindow):
         if self.thread:
             return
         if not self.medias:
-            self.status.setText("Choisissez un dossier puis lancez un scan.")
+            self.status.setText("Aucun fichier connu ici : lancez un scan." if self.loaded_scope and self.loaded_scope[0]
+                                else "Choisissez un dossier puis lancez un scan.")
             return
         bad = sum(1 for i in self.issues.values() if i)
         text = f"{bad} non conforme(s) sur {len(self.medias)} · {self.model.rowCount()} affiché(s)"
@@ -599,6 +616,10 @@ class MainWindow(QMainWindow):
                 text += f", {len(s['errors'])} emplacement(s) inaccessible(s)"
             if s["stopped"]:
                 text += " (interrompu)"
+        elif not self.config["all"]:
+            known = find(self.config["libraries"], self.current_root())
+            if known and date_text(known["scanned"]):
+                text += f"   |   Dernier scan le {date_text(known['scanned'])}"
         self.status.setText(text)
 
     def _media_at(self, index):
@@ -733,11 +754,95 @@ class MainWindow(QMainWindow):
         text = self.path.text().strip().strip('"')
         return normalize(text) if text else ""
 
+    def current_scopes(self):
+        """[(dossier, sous-dossiers)] affichés et scannés."""
+        if self.config["all"]:
+            return scopes(self.config["libraries"])
+        root = self.current_root()
+        return [(root, self.recursive.isChecked())] if root else []
+
+    def list_libraries(self):
+        box, libraries, root = self.library_box, self.config["libraries"], self.current_root()
+        box.clear()
+        for x in libraries:
+            box.addItem(x["name"], x["path"])
+            box.setItemData(box.count() - 1, x["path"], Qt.ToolTipRole)
+        if len(libraries) > 1:
+            box.addItem("Toutes les bibliothèques", ALL)
+        known = find(libraries, root)
+        if self.config["all"]:
+            current = box.findData(ALL)
+        elif known:
+            current = libraries.index(known)
+        else:
+            box.insertItem(0, "Autre dossier" if root else "Aucune bibliothèque", None)
+            current = 0
+        box.insertSeparator(box.count())
+        box.addItem("Gérer les bibliothèques…", MANAGE)
+        box.setCurrentIndex(max(0, current))
+        self.recursive.setEnabled(not self.thread and not self.config["all"])
+        self.path.setPlaceholderText(f"{len(libraries)} dossiers affichés ensemble" if self.config["all"] else PATH_HINT)
+
+    def choose_library(self, index):
+        key = self.library_box.itemData(index)
+        if key == MANAGE:
+            self.list_libraries()       # remet la bibliothèque affichée dans la liste
+            self.manage_libraries()
+        elif key == ALL:
+            self.config["all"] = True
+            self.path.clear()
+            self.load_library()
+        elif key:
+            self.recursive.blockSignals(True)
+            self.recursive.setChecked(find(self.config["libraries"], key)["recursive"])
+            self.recursive.blockSignals(False)
+            self.path.setText(key)
+            self.load_library()
+
+    def manage_libraries(self):
+        old = self.config["libraries"]
+        lib = Library(self.db_path)
+        counts = {x["path"]: lib.count(x["path"], x["recursive"]) for x in old}
+        lib.close()
+        d = LibrariesDialog(self, old, counts)
+        if d.exec():
+            self.set_libraries(d.libraries)
+
+    def set_libraries(self, libraries):
+        gone = [x for x in self.config["libraries"] if not find(libraries, x["path"])]
+        lib = Library(self.db_path)
+        for x in gone:
+            lib.forget(x["path"], x["recursive"], [(k["path"], k["recursive"]) for k in libraries])
+        lib.close()
+        self.config["libraries"] = libraries
+        root = self.current_root()
+        known = find(libraries, root)
+        if known:
+            self.recursive.blockSignals(True)
+            self.recursive.setChecked(known["recursive"])
+            self.recursive.blockSignals(False)
+        elif find(gone, root) or self.config["all"] and len(libraries) < 2:
+            self.config["all"] = False
+            self.path.setText(libraries[0]["path"] if libraries else "")
+        self.load_library(force=True)
+
+    def open_path(self):
+        """Entrée : affiche un dossier déjà connu ; ne scanne que s'il ne l'est pas."""
+        self.load_library()
+        if not self.medias:
+            self.toggle_scan()
+
     def load_library(self, force=False):
         """Affiche ce qui est déjà connu pour ce dossier, sans rien relire."""
         if self.thread:
             return
-        scope = (self.current_root(), self.recursive.isChecked())
+        root = self.current_root()
+        if root:
+            self.config["all"] = False
+        known = find(self.config["libraries"], root)
+        if known:
+            known["recursive"] = self.recursive.isChecked()
+        scope = self.current_scopes()
         if scope == self.loaded_scope and not force:
             return
         if not force:
@@ -745,10 +850,12 @@ class MainWindow(QMainWindow):
             self.changes_btn.hide()
         self.loaded_scope = scope
         medias = []
-        if scope[0]:
+        if scope:
             lib = Library(self.db_path)
-            medias = lib.load(*scope)
+            for s in scope:
+                medias += lib.load(*s)
             lib.close()
+        self.list_libraries()
         self.arr.attach_all(medias)
         self.medias = {m["path"]: m for m in medias}
         self.save_config()
@@ -780,7 +887,7 @@ class MainWindow(QMainWindow):
             self.status.setText("Arrêt en cours…")
             return
         root = self.current_root()
-        if not root or not os.path.exists(root):
+        if not self.config["all"] and not (root and os.path.exists(root)):
             QMessageBox.warning(self, "Chemin introuvable", f"Ce chemin n'existe pas ou n'est pas accessible :\n{root or '(vide)'}")
             return
         ffprobe = find_tool("ffprobe")
@@ -791,7 +898,7 @@ class MainWindow(QMainWindow):
         self.changes_btn.hide()
         self._set_scanning(True)
         self.status.setText("Recherche des fichiers…")
-        self.thread = ScanThread(root, self.recursive.isChecked(), self.reread.isChecked(),
+        self.thread = ScanThread(self.current_scopes(), self.reread.isChecked(),
                                  ffprobe, find_tool("mkvmerge"), self.db_path, self)
         self.thread.batch.connect(self.on_batch)
         self.thread.done.connect(self.on_done)
@@ -800,8 +907,9 @@ class MainWindow(QMainWindow):
     def _set_scanning(self, on):
         self.scan_btn.setText("Arrêter" if on else "Scanner")
         self.scan_btn.setEnabled(True)
-        for w in (self.path, self.recursive, self.reread, self.arr_btn):
+        for w in (self.library_box, self.path, self.recursive, self.reread, self.arr_btn):
             w.setEnabled(not on)
+        self.recursive.setEnabled(not on and not self.config["all"])
         self.progress.setVisible(on)
         self.progress.setRange(0, 0)
         self.update_fix_button()
@@ -824,12 +932,29 @@ class MainWindow(QMainWindow):
         self.thread = None
         self._set_scanning(False)
         self.last_scan = result
+        if not result["fatal"]:
+            self.remember_scan(result)
         self.changes_btn.setVisible(bool(result["removed"] or result["errors"]))
         self.load_library(force=True)
         if result["fatal"]:
             QMessageBox.critical(self, "Erreur pendant le scan", result["fatal"])
         elif not result["stopped"]:
             self.start_sync()
+
+    def remember_scan(self, result):
+        """Ajoute le dossier scanné aux bibliothèques, sauf s'il est dans l'une d'elles, et date les scans complets."""
+        libraries, scanned = self.config["libraries"], self.current_scopes()
+        for path, sub in scanned:
+            inside = any(x["recursive"] and in_scope(path, x["path"], True) for x in libraries)
+            if not find(libraries, path) and not inside and os.path.isdir(path):
+                libraries.append(new_library(libraries, path, sub))
+        if not result["stopped"]:
+            now = datetime.now().isoformat(timespec="seconds")
+            for x in libraries:
+                covered = any(in_scope(x["path"], p, True) if sub else find([x], p) and not x["recursive"]
+                              for p, sub in scanned)
+                if covered and not any(in_scope(x["path"], e, True) for e in result["errors"]):
+                    x["scanned"] = now
 
     def show_changes(self):
         s = self.last_scan
@@ -1169,7 +1294,7 @@ class MainWindow(QMainWindow):
             if kind == "csv":
                 report.export_csv(path, rows)
             else:
-                report.export_html(path, rows, self.current_root(), len(self.medias))
+                report.export_html(path, rows, self.current_root() or "Toutes les bibliothèques", len(self.medias))
         except OSError as e:
             QMessageBox.critical(self, "Export impossible", f"{e.strerror or e}\n{path}")
             return

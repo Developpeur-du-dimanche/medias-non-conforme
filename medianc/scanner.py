@@ -40,9 +40,10 @@ class ScanThread(QThread):
     batch = Signal(list, int, int)  # médias, faits, total
     done = Signal(dict)             # stopped, errors, fatal, new, modified, removed
 
-    def __init__(self, root, recursive, reread, ffprobe, mkvmerge, db_path, parent=None):
+    def __init__(self, roots, reread, ffprobe, mkvmerge, db_path, parent=None):
+        """roots : [(dossier, sous-dossiers)]"""
         super().__init__(parent)
-        self.args = (normalize(root), recursive, reread, ffprobe, mkvmerge, db_path)
+        self.args = ([(normalize(r), sub) for r, sub in roots], reread, ffprobe, mkvmerge, db_path)
 
     def run(self):
         result = {"errors": {}, "fatal": "", "new": 0, "modified": 0, "removed": []}
@@ -54,13 +55,17 @@ class ScanThread(QThread):
         self.done.emit(result)
 
     def _scan(self, result):
-        root, recursive, reread, ffprobe, mkvmerge, db_path = self.args
+        roots, reread, ffprobe, mkvmerge, db_path = self.args
         stopped = self.isInterruptionRequested
-        files = list_media(root, recursive, stopped, result["errors"])
+        files = {}      # sans doublon si deux dossiers se recouvrent
+        for root, recursive in roots:
+            files.update((f[0], f) for f in list_media(root, recursive, stopped, result["errors"]))
+        files = list(files.values())
         if stopped():
             return
-        if root in result["errors"]:
-            raise OSError(result["errors"][root])
+        # Un dossier inaccessible n'empêche pas de scanner les autres ; prune() garde ce qu'on en connaît.
+        if all(root in result["errors"] for root, _ in roots):
+            raise OSError("\n".join(f"{root} : {result['errors'][root]}" for root, _ in roots))
         total, done, out, last = len(files), 0, [], time.monotonic()
         self.batch.emit([], 0, total)
         lib = Library(db_path, "mkvmerge" if mkvmerge else "ffprobe")
@@ -78,7 +83,8 @@ class ScanThread(QThread):
                 out, last = [], time.monotonic()
 
         try:
-            lib.begin(root, recursive)
+            for root in roots:
+                lib.begin(*root)
             pending, todo, exhausted = {}, iter(files), False
             while not stopped():
                 while not exhausted and len(pending) < WORKERS * 2 and not stopped():
@@ -88,6 +94,8 @@ class ScanThread(QThread):
                         break
                     media, status = lib.lookup(*f)
                     if media and not reread:
+                        if status == NEW:   # connu sous un autre chemin
+                            lib.put(*f, status, media)
                         add(media, status)
                     else:
                         pending[pool.submit(probe, f[0], f[1], ffprobe, mkvmerge)] = (f, status)
@@ -101,7 +109,9 @@ class ScanThread(QThread):
                     add(media, status)
             self.batch.emit(out, done, total)
             if not stopped():
-                result["removed"] = lib.prune(root, recursive, {f[0] for f in files}, result["errors"])
+                seen = {f[0] for f in files}
+                for root in roots:
+                    result["removed"] += lib.prune(*root, seen, result["errors"])
         finally:
             pool.shutdown(wait=True, cancel_futures=True)
             lib.close()

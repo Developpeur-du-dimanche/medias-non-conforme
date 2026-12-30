@@ -35,6 +35,18 @@ git push origin v1.0.0
   l'inverse) n'est pas détectée.
 - L'export (HTML ou CSV) contient les problèmes affichés, filtres compris.
 
+### Bibliothèques
+
+La liste en haut à gauche passe d'un dossier déjà scanné à un autre, sans rescanner.
+
+- Un dossier scanné y est ajouté automatiquement, sauf s'il est à l'intérieur d'une bibliothèque existante.
+- **Toutes les bibliothèques** les affiche ensemble ; **Scanner** les met alors toutes à jour. Un dossier inaccessible
+  est signalé et ce qu'on en connaît est conservé.
+- **Gérer les bibliothèques…** : ajouter, renommer, retirer. Retirer une bibliothèque ne touche pas aux fichiers.
+- Entrée dans le champ du dossier affiche ce qui est connu, et ne lance un scan que si rien ne l'est.
+- Un fichier déjà lu sous un autre chemin (même nom, taille et date) n'est pas relu : on peut déplacer un dossier ou
+  changer de lecteur réseau.
+
 ## Ignorer un problème
 
 Lien **Ignorer** à côté du problème dans le panneau de détails, ou bouton **Ignorer** (aussi au clic droit) pour
