@@ -78,6 +78,7 @@ def load_config(path):
         config["filters"] = {
             "view": str(filters.get("view", "")), "rule": str(filters.get("rule") or ""),
             "search": str(filters.get("search", "")),
+            "scan": str(filters.get("scan") or ""),
             "tags": {str(t): s for t, s in filters.get("tags", {}).items() if s in (IN, OUT)},
             "sort": int(filters.get("sort", 0)), "descending": bool(filters.get("descending", False))}
         config["arr"] = [{k: str(i[k]) for k in ("id", "name", "url", "key")} for i in saved.get("arr", [])]
@@ -351,6 +352,13 @@ class MainWindow(QMainWindow):
         self.export_btn.setMenu(menu)
         filters.addWidget(self.view_filter)
         filters.addWidget(self.rule_filter)
+        self.scan_filter = QComboBox(toolTip="Balayage de la vidéo, tel que déclaré par le fichier")
+        for text, key in (("Toutes les vidéos", ""), ("Entrelacées", "interlaced"), ("Progressives", "progressive"),
+                          ("Balayage inconnu", "unknown")):
+            self.scan_filter.addItem(text, key)
+        self.scan_filter.currentIndexChanged.connect(self.refresh)
+        self.scan_filter.activated.connect(self.scan_chosen)
+        filters.addWidget(self.scan_filter)
         self.tag_filter = TagFilter()
         self.tag_filter.changed.connect(self.refresh)
         filters.addWidget(self.tag_filter)
@@ -446,6 +454,9 @@ class MainWindow(QMainWindow):
         for w in (self.view_filter, self.rule_filter, self.search):
             w.blockSignals(True)
         self.view_filter.setCurrentIndex(max(0, self.view_filter.findData(saved["view"])))
+        self.scan_filter.blockSignals(True)
+        self.scan_filter.setCurrentIndex(max(0, self.scan_filter.findData(saved["scan"])))
+        self.scan_filter.blockSignals(False)
         if saved["rule"]:
             self.rule_filter.addItem("", saved["rule"])     # libellé posé par reevaluate()
         self.search.setText(saved["search"])
@@ -458,7 +469,7 @@ class MainWindow(QMainWindow):
     def _filters(self):
         header = self.table.horizontalHeader()
         return {"view": self.view_filter.currentData(), "rule": self.rule_filter.currentData() or "",
-                "search": self.search.text(), "tags": dict(self.tag_filter.state),
+                "scan": self.scan_filter.currentData(), "search": self.search.text(), "tags": dict(self.tag_filter.state),
                 "sort": header.sortIndicatorSection(), "descending": header.sortIndicatorOrder() == Qt.DescendingOrder}
 
     # --- Critères ---
@@ -528,10 +539,15 @@ class MainWindow(QMainWindow):
         self.refresh()
 
     # --- Résultats ---
+    def scan_chosen(self):
+        """On cherche parmi tous les fichiers, pas seulement les non conformes ; l'affichage reste modifiable ensuite."""
+        if self.scan_filter.currentData() and self.view_filter.currentData() == "bad":
+            self.view_filter.setCurrentIndex(self.view_filter.findData("all"))
+
     def refresh(self):
         selected = self._media_at(self.table.currentIndex())
         view, rid = self.view_filter.currentData(), self.rule_filter.currentData()
-        needle = rules.fold(self.search.text().strip())
+        needle, scan = rules.fold(self.search.text().strip()), self.scan_filter.currentData()
         rows = []
         for path, m in self.medias.items():
             issues = (self.hidden if view == "ignored" else self.issues).get(path, [])
@@ -540,6 +556,8 @@ class MainWindow(QMainWindow):
             if not issues and (view != "all" or rid):
                 continue
             if view == "recent" and not m.get("status"):
+                continue
+            if scan and not rules.has_scan(m, scan):
                 continue
             if self.tag_filter.state and not self.tag_filter.accepts(arr.tags(m)):
                 continue
@@ -613,7 +631,7 @@ class MainWindow(QMainWindow):
                             + self.arr_html(media))
         self.tracks.setRowCount(len(media["tracks"]))
         for r, t in enumerate(media["tracks"]):
-            extra = (f"{t['width']}×{t['height']}" if t["type"] == "video"
+            extra = (rules.video_text(t) if t["type"] == "video"
                      else rules.audio_text(t) if t["type"] == "audio" else rules.lines_text(t))
             values = (rules.KIND_LABEL[t["type"]], t["n"], rules.norm_lang(t["lang"]) or "—",
                       t["title"], t["codec"], rules.flags_text(t), extra)

@@ -4,7 +4,7 @@ import os
 import sqlite3
 
 NEW, MODIFIED = "nouveau", "modifié"
-FORMAT = 2  # à incrémenter si le contenu produit par probe() change
+FORMAT = 3  # à incrémenter si le contenu produit par probe() change
 
 
 def normalize(path):

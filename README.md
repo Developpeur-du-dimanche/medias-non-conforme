@@ -28,6 +28,11 @@ git push origin v1.0.0
   « Tout relire » force la lecture complète.
 - Changer un critère recalcule les résultats immédiatement, sans scan.
 - Les filtres (affichage, critère, tags, recherche) et le tri sont conservés d'une ouverture à l'autre.
+- Le filtre **Toutes les vidéos** ne garde que les vidéos entrelacées, progressives ou de balayage inconnu. Un fichier à
+  plusieurs vidéos apparaît dès que l'une d'elles correspond. Le critère « Vidéo entrelacée » (désactivé au départ) les
+  signale comme problème, et « Balayage » est disponible dans les critères personnalisés sur une piste vidéo.
+- Le balayage est celui que le fichier déclare : une vidéo mal étiquetée (images progressives marquées entrelacées, ou
+  l'inverse) n'est pas détectée.
 - L'export (HTML ou CSV) contient les problèmes affichés, filtres compris.
 
 ## Ignorer un problème

@@ -36,6 +36,20 @@ def lines_text(t):
     return "" if n is None else f"{n} ligne{'s' * (n > 1)}"
 
 
+SCANS = {"interlaced": "entrelacé", "progressive": "progressif"}
+
+
+def video_text(t):
+    """« 1920×1080 · entrelacé », sans le balayage s'il est inconnu."""
+    scan = SCANS.get(t.get("scan"))     # absent des fichiers lus avant son ajout
+    return f"{t['width']}×{t['height']}" + (f" · {scan}" if scan else "")
+
+
+def has_scan(media, wanted):
+    """Au moins une piste vidéo de ce balayage ; "unknown" : balayage inconnu ou pas encore lu."""
+    return any((t.get("scan") or "unknown") == wanted for t in tracks(media, "video"))
+
+
 def flags_text(t):
     return ", ".join(FLAGS[f] for f in t["flags"])
 
@@ -143,6 +157,10 @@ def _no_audio(m, p):
     return ["Aucune piste audio"] if not m["error"] and not tracks(m, "audio") else []
 
 
+def _interlaced(m, p):
+    return [f"Entrelacée : {describe(t)}" for t in tracks(m, "video") if t.get("scan") == "interlaced"]
+
+
 def _multi_default(m, p):
     out = []
     for kind in ("audio", "subtitle"):
@@ -224,6 +242,7 @@ BUILTIN = [
     Rule("arr_untracked", "Fichier non suivi par Radarr/Sonarr", _arr_untracked),
     Rule("arr_unseen", "Radarr à actualiser (fichier absent ou renommé)", _arr_unseen),
     Rule("arr_no_release", "Release d'origine inconnue de Radarr/Sonarr", _arr_no_release),
+    Rule("interlaced", "Vidéo entrelacée", _interlaced),
     Rule("multi_default", "Plusieurs pistes par défaut", _multi_default),
     Rule("no_default_audio", "Aucun audio par défaut", _no_default_audio),
     Rule("title_flag", "Titre forcé/SDH sans le flag correspondant", _title_flag),
@@ -277,7 +296,8 @@ FIELDS = {
     "track": {**_TRACK_FIELDS, **_SIBLING_FIELDS},   # audio ou sous-titre : règles de correction seulement
     "video": {**_TRACK_FIELDS,
               "width": ("Largeur (px)", "num", lambda t: t["width"]),
-              "height": ("Hauteur (px)", "num", lambda t: t["height"])},
+              "height": ("Hauteur (px)", "num", lambda t: t["height"]),
+              "scan": ("Balayage (entrelacé / progressif)", "text", lambda t: SCANS.get(t.get("scan")))},
 }
 OPS = {
     "text": {"contains": "contient", "not_contains": "ne contient pas", "eq": "est égal à",

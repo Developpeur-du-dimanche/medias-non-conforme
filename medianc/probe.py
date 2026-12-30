@@ -63,6 +63,21 @@ def _bitrate(stream, tags):
     return _num(stream.get("bit_rate"), int) or _num(stats, int)
 
 
+def video_scan(stream, path, ffprobe):
+    """"progressive", "interlaced", ou "" si inconnu, d'après ce que le fichier déclare (l'image n'est pas examinée)."""
+    order = stream.get("field_order", "unknown")
+    if order != "unknown":
+        return "progressive" if order == "progressive" else "interlaced"
+    # Rarement indiqué pour le HEVC : la première image décodée le dit.
+    try:
+        _, data, _ = _run_json([ffprobe, "-v", "error", "-print_format", "json", "-select_streams", str(stream["index"]),
+                                "-read_intervals", "%+#1", "-show_entries", "frame=interlaced_frame", path])
+    except (subprocess.TimeoutExpired, OSError):
+        return ""
+    flag = next((f["interlaced_frame"] for f in data.get("frames", []) if "interlaced_frame" in f), None)
+    return "" if flag is None else "interlaced" if flag else "progressive"
+
+
 def subtitle_lines(stream, count=None):
     """Nombre de répliques, None si inconnu. mkvmerge l'enregistre dans ses statistiques, comme le débit."""
     tags = {k.lower(): v for k, v in stream.get("tags", {}).items()}
@@ -145,6 +160,7 @@ def probe(path, size, ffprobe, mkvmerge=None):
             "channels": _num(s.get("channels"), int),
             "bitrate": _bitrate(s, tags) if kind == "audio" else 0,
             **({"lines": subtitle_lines(s)} if kind == "subtitle" else {}),
+            **({"scan": video_scan(s, str(p), ffprobe)} if kind == "video" else {}),
             "width": _num(s.get("width"), int),
             "height": _num(s.get("height"), int),
         })
