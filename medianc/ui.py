@@ -23,6 +23,7 @@ from .ignored import IgnoreStore
 from .langedit import LangCompleter
 from .library import Library, normalize
 from .probe import find_tool
+from .renamedialog import RenameDialog, RenameThread
 from .ruledialog import ConditionRow, CustomRuleDialog, FixRulesDialog
 from .scanner import ScanThread
 from .subviewer import show_subtitles
@@ -364,6 +365,10 @@ class MainWindow(QMainWindow):
         search_row = QHBoxLayout()
         search_row.addWidget(self.search, 1)
         search_row.addWidget(self.tags_btn)
+        self.rename_btn = QPushButton("Renommer via Radarr…", toolTip="Faire renommer les fichiers sélectionnés par "
+                                      "Radarr/Sonarr, selon son format de nommage")
+        self.rename_btn.clicked.connect(self.rename_selection)
+        search_row.addWidget(self.rename_btn)
         tl.addLayout(search_row)
 
         self.model = ResultModel()
@@ -640,6 +645,7 @@ class MainWindow(QMainWindow):
         self.fill_ignore_menu(menu.addMenu("Ignorer"))
         if self.arr.contexts and not self.thread:
             menu.addAction("Modifier les tags…", lambda: self.edit_tags(True))
+            menu.addAction("Renommer via Radarr/Sonarr…", self.rename_selection)
         menu.addAction("Afficher dans l'Explorateur", lambda: self.reveal(media))
         menu.addAction("Copier le chemin", lambda: QApplication.clipboard().setText(media["path"]))
         page, torrent = arr.page_url(media), arr.torrent_url(media)
@@ -910,6 +916,51 @@ class MainWindow(QMainWindow):
             box.setTextFormat(Qt.PlainText)
             box.open()
 
+    def rename_selection(self):
+        medias = self.selected_medias()
+        if self.thread or not medias or not self.arr.contexts:
+            return
+        d = RenameDialog(self, medias, self.config["arr"])
+        if d.exec():
+            self.start_rename(d.jobs())
+        d.deleteLater()
+
+    def start_rename(self, rows):
+        if self.thread or not rows:
+            return
+        self.thread = RenameThread(rows, self.config["arr"], self.db_path, self)
+        self._set_scanning(True)
+        self.thread.progress.connect(self.on_rename_progress)
+        self.thread.done.connect(self.on_rename_done)
+        self.thread.start()
+
+    def on_rename_progress(self, i, total, name):
+        self.progress.setRange(0, total)
+        self.progress.setValue(i)
+        if self.scan_btn.isEnabled():
+            self.status.setText(f"Renommage {i + 1} / {total} · {name}")
+
+    def on_rename_done(self, result):
+        self.thread.wait()
+        self.thread.deleteLater()
+        self.thread = None
+        self._set_scanning(False)
+        for old, new, media, server_path in result["renamed"]:
+            media["arr"]["file"]["path"] = server_path
+            self.ignored.renamed(old, new)
+        self.ignored.save()
+        self.arr.save()
+        self.arr.configure(self.config["arr"])
+        self.load_library(force=True)
+        self.status.setText(f"{len(result['renamed'])} fichier(s) renommé(s)" + (" (interrompu)" if result["stopped"] else ""))
+        notes = result["failed"] + [f"{os.path.basename(p)} : {e}" for p, e in result["errors"][:10]]
+        if len(result["errors"]) > 10:
+            notes.append(f"… et {len(result['errors']) - 10} autre(s)")
+        if notes:
+            box = QMessageBox(QMessageBox.Warning, "Renommage", "\n".join([self.status.text(), "", *notes]), QMessageBox.Ok, self)
+            box.setTextFormat(Qt.PlainText)
+            box.open()
+
     def arr_html(self, media):
         """Release d'origine et explication des écarts, pour le panneau de détails."""
         link, e = media.get("arr"), report.escape
@@ -956,6 +1007,7 @@ class MainWindow(QMainWindow):
         n = len(self.table.selectionModel().selectedRows())
         self.fix_btn.setText(f"Corriger ({n})…" if n > 1 else "Corriger…")
         self.fix_btn.setEnabled(n > 0 and self.can_fix())
+        self.rename_btn.setEnabled(n > 0 and bool(self.arr.contexts) and not self.thread)
         self.tags_btn.setEnabled(self.model.rowCount() > 0 and not self.thread)
         self.ignore_btn.setEnabled(any(self.issues.get(m["path"]) or self.hidden.get(m["path"])
                                        for m in self.selected_medias()))

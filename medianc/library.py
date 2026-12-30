@@ -65,6 +65,18 @@ class Library:
         self.db.execute("DELETE FROM media WHERE path=?", (old,))
         self.put(new, size, mtime, row[0] if row else "", media)
 
+    def moved(self, old, new, size, mtime):
+        """Fichier renommé sans que son contenu change : rien à relire."""
+        row = self.db.execute("SELECT variant, status, data FROM media WHERE path=?", (old,)).fetchone()
+        if not row:
+            return
+        folder, name = os.path.split(new)
+        media = {**json.loads(row[2]), "path": new, "name": name, "folder": folder,
+                 "ext": os.path.splitext(name)[1].lower()}
+        self.db.execute("DELETE FROM media WHERE path=?", (old,))
+        self.db.execute("INSERT OR REPLACE INTO media VALUES(?,?,?,?,?,?)",
+                        (new, size, mtime, row[0], row[1], json.dumps(media, ensure_ascii=False)))
+
     def prune(self, root, recursive, seen, unreadable):
         """Retire les fichiers disparus, sauf sous un dossier qui n'a pas pu être lu."""
         gone = [p for p in self._paths(root, recursive)

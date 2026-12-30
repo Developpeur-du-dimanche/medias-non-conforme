@@ -83,8 +83,11 @@ se fait à l'enregistrement puis après chaque scan ; elle ne fait que lire.
   inclus (✓), et aucun des tags exclus (✕).
 - **Modifier les tags…** ajoute, retire ou crée des tags dans Radarr/Sonarr, sur tous les fichiers affichés (donc
   filtrés par critère, tag ou recherche) ou sur la sélection. Case cochée : tag partout ; décochée : nulle part ;
-  grisée : inchangé. C'est la seule écriture faite dans Radarr/Sonarr, et elle ne touche que les tags. Un tag de série
-  vaut pour toute la série. Renommer ou supprimer un tag se fait dans Radarr/Sonarr.
+  grisée : inchangé. Seuls les tags sont touchés. Un tag de série vaut pour toute la série. Renommer ou supprimer un tag se fait dans Radarr/Sonarr.
+- **Renommer via Radarr…** (bouton ou clic droit) fait renommer les fichiers sélectionnés par Radarr/Sonarr, selon son
+  format de nommage, après un aperçu. Radarr calcule les custom formats à partir de ce qu'il sait du fichier, pas
+  toujours de la release d'origine : la dernière colonne indique ceux que le nom perdrait, et ces fichiers ne sont pas
+  cochés d'office. Le renommage doit être activé dans Radarr/Sonarr, et le fichier connu sous son nom actuel.
 - Les fichiers sont associés par leur nom, les dossiers parents départageant les homonymes : les chemins Docker/NAS
   peuvent différer. À défaut, un film est associé par le nom de son dossier, même si Radarr le croit sans fichier.
   Le critère « Radarr à actualiser » liste ces cas. Un doublon dont l'autre exemplaire est suivi reste « non suivi ».
