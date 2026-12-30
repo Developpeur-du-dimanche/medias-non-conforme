@@ -120,6 +120,14 @@ class Fake(BaseHTTPRequestHandler):
             rows = api[{"1": "grabbed", "3": "downloadFolderImported"}[q["eventType"][0]]]
             size, page = int(q["pageSize"][0]), int(q["page"][0])
             body = {"totalRecords": len(rows), "records": rows[(page - 1) * size:page * size]}
+        elif name == "rename":
+            owner = int((q.get("movieId") or q["seriesId"])[0])
+            body = [r for r in api.get("renames", []) if owner in (r.get("movieId"), r.get("seriesId"))]
+        elif name.startswith(("moviefile/", "episodefile/")):
+            body = {"path": api["paths"][int(name.split("/")[1])]}
+        elif name.startswith("command/"):
+            self.server.rename()
+            body = {"id": 5, "status": "completed"}
         elif name == "parse":
             body = {"title": q["title"][0], "customFormats": named("VFF", "WEB/DL")}
         if self.headers.get("X-Api-Key") != "cle":
@@ -151,6 +159,8 @@ class Fake(BaseHTTPRequestHandler):
         elif (method, name) == ("POST", "tag"):
             code, answer = 201, {"id": max(t["id"] for t in api["tag"]) + 1, "label": body["label"]}
             api["tag"].append(answer)
+        elif (method, name) == ("POST", "command"):
+            code, answer = 201, {"id": 5, "status": "queued"}
         elif method == "PUT" and name in ("movie/editor", "series/editor"):
             kind = name.split("/")[0]
             ids = body["movieIds" if kind == "movie" else "seriesIds"]

@@ -1,11 +1,10 @@
-import copy
 import json
 import os
 import subprocess
 import sys
 import time
-import uuid
 from collections import Counter
+from datetime import datetime
 from pathlib import Path
 
 from PySide6.QtCore import (QAbstractTableModel, QModelIndex, QSortFilterProxyModel, QStandardPaths,
@@ -17,14 +16,17 @@ from PySide6.QtWidgets import (
     QProgressBar, QPushButton, QScrollArea, QSplitter, QTableView, QTableWidget, QTableWidgetItem,
     QTextBrowser, QToolButton, QVBoxLayout, QWidget)
 
-from . import arr, fixer, languages, report, rules
+from . import arr, fixer, fixrules, languages, report, rules
 from .arrdialog import ArrDialog, SyncThread
 from .audioplayer import listen
 from .fixdialogs import BatchFixDialog, EditDialog, _FixDialog
 from .ignored import IgnoreStore
 from .langedit import LangCompleter
-from .library import Library, normalize
+from .library import Library, in_scope, normalize
+from .librarydialog import LibrariesDialog, date_text, find, new_library, scopes
 from .probe import find_tool
+from .renamedialog import RenameDialog, RenameThread
+from .ruledialog import ConditionRow, CustomRuleDialog, FixRulesDialog
 from .scanner import ScanThread
 from .subviewer import show_subtitles
 from .tagdialog import TagDialog, TagThread
@@ -58,6 +60,10 @@ QProgressBar::chunk { background: #5b9dd9; border-radius: 3px; }
 """
 
 
+ALL, MANAGE = "*", "?"      # entrées spéciales de la liste des bibliothèques (interdites dans un chemin)
+PATH_HINT = "Dossier à analyser (saisir, parcourir ou glisser-déposer)"
+
+
 def data_dir():
     base = os.environ.get("MEDIANC_DATA") or os.path.join(
         QStandardPaths.writableLocation(QStandardPaths.GenericDataLocation), "MediaNonConforme")
@@ -67,16 +73,24 @@ def data_dir():
 
 def load_config(path):
     config = {"root": "", "recursive": True, "network_copy": True, "arr": [], "filters": {},
-              "rules": rules.default_config()}
+              "libraries": [], "all": False,
+              "fix_rules": fixrules.examples(), "batch": {}, "rules": rules.default_config()}
     try:
         saved = json.loads(path.read_text("utf-8"))
         config["root"] = str(saved.get("root", ""))
         config["recursive"] = bool(saved.get("recursive", True))
         config["network_copy"] = bool(saved.get("network_copy", True))
+        # Avant les bibliothèques, seul le dernier dossier était retenu.
+        old_root = [new_library([], normalize(config["root"]), config["recursive"])] if config["root"] else []
+        config["libraries"] = [{"name": str(x["name"]), "path": str(x["path"]), "recursive": bool(x["recursive"]),
+                                "scanned": str(x["scanned"])} for x in saved["libraries"]] if "libraries" in saved else old_root
+        config["all"] = bool(saved.get("all", False)) and bool(config["libraries"])
+        config["batch"] = {str(k): [bool(on), str(text)] for k, (on, text) in saved.get("batch", {}).items()}
         filters = saved.get("filters", {})
         config["filters"] = {
             "view": str(filters.get("view", "")), "rule": str(filters.get("rule") or ""),
             "search": str(filters.get("search", "")),
+            "scan": str(filters.get("scan") or ""),
             "tags": {str(t): s for t, s in filters.get("tags", {}).items() if s in (IN, OUT)},
             "sort": int(filters.get("sort", 0)), "descending": bool(filters.get("descending", False))}
         config["arr"] = [{k: str(i[k]) for k in ("id", "name", "url", "key")} for i in saved.get("arr", [])]
@@ -88,6 +102,8 @@ def load_config(path):
         for r in saved["rules"]["custom"]:
             if not any(rules.validate_condition(r["scope"], c) for c in r["conditions"]):
                 config["rules"]["custom"].append(r)
+        if "fix_rules" in saved:
+            config["fix_rules"] = [r for r in saved["fix_rules"] if not fixrules.problem(r)]
     except FileNotFoundError:
         pass
     except (ValueError, KeyError, TypeError, AttributeError):
@@ -228,138 +244,6 @@ class RuleRow(QFrame):
         self.count.setText(str(n) if n else "")
 
 
-class ConditionRow(QWidget):
-    remove = Signal(object)
-
-    def __init__(self, scope, cond=None):
-        super().__init__()
-        lay = QHBoxLayout(self)
-        lay.setContentsMargins(0, 0, 0, 0)
-        self.field, self.op = QComboBox(), QComboBox()
-        self.value = QLineEdit(placeholderText="Valeur")
-        delete = QToolButton(text="✕", toolTip="Retirer la condition", autoRaise=True)
-        delete.clicked.connect(lambda: self.remove.emit(self))
-        for w, stretch in ((self.field, 2), (self.op, 2), (self.value, 3), (delete, 0)):
-            lay.addWidget(w, stretch)
-        self.field.currentIndexChanged.connect(self._fill_ops)
-        self.op.currentIndexChanged.connect(self._op_changed)
-        self.set_scope(scope)
-        if cond:
-            self.field.setCurrentIndex(self.field.findData(cond["field"]))
-            self.op.setCurrentIndex(self.op.findData(cond["op"]))
-            self.value.setText(cond["value"])
-
-    def _is_lang(self):
-        return self.field.currentData() == "lang" and self.op.currentData() in ("eq", "ne")
-
-    def _op_changed(self):
-        self.value.setEnabled(self.op.currentData() not in rules.NO_VALUE_OPS)
-        if self._is_lang() and not self.value.completer():
-            LangCompleter(self.value)
-        elif not self._is_lang() and self.value.completer():
-            self.value.completer().deleteLater()
-            self.value.setCompleter(None)
-
-    def problem(self):
-        """Erreur de langue ; les autres sont vues par rules.validate_condition."""
-        return languages.input_error(self.value.text()) if self._is_lang() else ""
-
-    def set_scope(self, scope):
-        self.scope = scope
-        keep = self.field.currentData()
-        self.field.blockSignals(True)
-        self.field.clear()
-        for key, (label, _, _) in rules.FIELDS[scope].items():
-            self.field.addItem(label, key)
-        self.field.setCurrentIndex(max(0, self.field.findData(keep)))
-        self.field.blockSignals(False)
-        self._fill_ops()
-
-    def _fill_ops(self):
-        key = self.field.currentData()
-        keep = self.op.currentData()
-        self.op.clear()
-        for op, label in rules.OPS[rules.FIELDS[self.scope][key][1]].items():
-            self.op.addItem(label, op)
-        self.op.setCurrentIndex(max(0, self.op.findData(keep)))
-        self.value.setPlaceholderText({
-            "flags": "ex. " + ", ".join(list(rules.FLAGS.values())[:3]),
-            "lang": "ex. fr, en, fr-CA", "codec": "ex. hevc, eac3, subrip", "ext": "ex. mkv",
-        }.get(key, "Valeur"))
-
-    def get(self):
-        value = languages.resolve(self.value.text()) if self._is_lang() else self.value.text()
-        return {"field": self.field.currentData(), "op": self.op.currentData(), "value": value}
-
-
-class CustomRuleDialog(QDialog):
-    def __init__(self, parent, rule=None):
-        super().__init__(parent)
-        self.setWindowTitle("Modifier le critère" if rule else "Nouveau critère")
-        self.setMinimumWidth(660)
-        self.rule = copy.deepcopy(rule) if rule else {
-            "id": uuid.uuid4().hex, "label": "", "enabled": True, "scope": "file",
-            "match": "all", "conditions": [{"field": "name", "op": "contains", "value": ""}]}
-        lay = QVBoxLayout(self)
-        self.label = QLineEdit(self.rule["label"], placeholderText="Nom du critère, ex. « Audio DTS stéréo »")
-        lay.addWidget(self.label)
-        line = QHBoxLayout()
-        self.scope, self.match = QComboBox(), QComboBox()
-        for k, v in rules.SCOPES.items():
-            self.scope.addItem(v, k)
-        self.match.addItem("toutes les conditions", "all")
-        self.match.addItem("au moins une condition", "any")
-        self.scope.setCurrentIndex(self.scope.findData(self.rule["scope"]))
-        self.match.setCurrentIndex(self.match.findData(self.rule["match"]))
-        for w in (QLabel("Signaler si"), self.scope, QLabel("remplit"), self.match):
-            line.addWidget(w)
-        line.addStretch()
-        lay.addLayout(line)
-        self.rows, self.conds = [], QVBoxLayout()
-        lay.addLayout(self.conds)
-        for c in self.rule["conditions"]:
-            self._add(c)
-        add = QPushButton("+ Condition", autoDefault=False)
-        add.clicked.connect(lambda: self._add())
-        lay.addWidget(add, 0, Qt.AlignLeft)
-        self.error = QLabel(wordWrap=True)
-        self.error.setStyleSheet("color:#e0655f")
-        lay.addWidget(self.error)
-        lay.addStretch()
-        buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
-        buttons.button(QDialogButtonBox.Save).setText("Enregistrer")
-        buttons.button(QDialogButtonBox.Cancel).setText("Annuler")
-        buttons.accepted.connect(self.accept)
-        buttons.rejected.connect(self.reject)
-        lay.addWidget(buttons)
-        self.scope.currentIndexChanged.connect(
-            lambda: [r.set_scope(self.scope.currentData()) for r in self.rows])
-
-    def _add(self, cond=None):
-        row = ConditionRow(self.scope.currentData(), cond)
-        row.remove.connect(self._remove)
-        self.rows.append(row)
-        self.conds.addWidget(row)
-
-    def _remove(self, row):
-        if len(self.rows) > 1:
-            self.rows.remove(row)
-            row.deleteLater()
-
-    def accept(self):
-        scope, conds = self.scope.currentData(), [r.get() for r in self.rows]
-        for row, c in zip(self.rows, conds):
-            if row._is_lang():
-                row.value.setText(c["value"])
-            problem = rules.validate_condition(scope, c) or row.problem()
-            if problem:
-                self.error.setText(problem)
-                return
-        self.rule.update(scope=scope, match=self.match.currentData(), conditions=conds)
-        self.rule["label"] = self.label.text().strip() or rules.describe_custom(self.rule)
-        super().accept()
-
-
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -394,9 +278,13 @@ class MainWindow(QMainWindow):
         root.setContentsMargins(14, 12, 14, 10)
 
         bar = QHBoxLayout()
+        self.library_box = QComboBox(sizeAdjustPolicy=QComboBox.AdjustToMinimumContentsLengthWithIcon,
+                                     minimumContentsLength=20, toolTip="Bibliothèque affichée, sans rescanner")
+        self.library_box.activated.connect(self.choose_library)
+        bar.addWidget(self.library_box)
         self.path = QLineEdit(self.config["root"],
-                              placeholderText="Dossier à analyser (saisir, parcourir ou glisser-déposer)")
-        self.path.returnPressed.connect(self.toggle_scan)
+                              placeholderText=PATH_HINT)
+        self.path.returnPressed.connect(self.open_path)
         self.path.editingFinished.connect(self.load_library)
         browse = QPushButton("Parcourir…")
         browse.clicked.connect(self.browse)
@@ -430,6 +318,9 @@ class MainWindow(QMainWindow):
         add = QPushButton("+ Critère personnalisé")
         add.clicked.connect(self.add_custom)
         ll.addWidget(add)
+        fix_rules = QPushButton("Règles de correction…", toolTip="Corrections proposées automatiquement par « Corriger… »")
+        fix_rules.clicked.connect(self.edit_fix_rules)
+        ll.addWidget(fix_rules)
         split.addWidget(left)
 
         self.rule_rows = {}
@@ -477,6 +368,13 @@ class MainWindow(QMainWindow):
         self.export_btn.setMenu(menu)
         filters.addWidget(self.view_filter)
         filters.addWidget(self.rule_filter)
+        self.scan_filter = QComboBox(toolTip="Balayage de la vidéo, tel que déclaré par le fichier")
+        for text, key in (("Toutes les vidéos", ""), ("Entrelacées", "interlaced"), ("Progressives", "progressive"),
+                          ("Balayage inconnu", "unknown")):
+            self.scan_filter.addItem(text, key)
+        self.scan_filter.currentIndexChanged.connect(self.refresh)
+        self.scan_filter.activated.connect(self.scan_chosen)
+        filters.addWidget(self.scan_filter)
         self.tag_filter = TagFilter()
         self.tag_filter.changed.connect(self.refresh)
         filters.addWidget(self.tag_filter)
@@ -491,6 +389,10 @@ class MainWindow(QMainWindow):
         search_row = QHBoxLayout()
         search_row.addWidget(self.search, 1)
         search_row.addWidget(self.tags_btn)
+        self.rename_btn = QPushButton("Renommer via Radarr…", toolTip="Faire renommer les fichiers sélectionnés par "
+                                      "Radarr/Sonarr, selon son format de nommage")
+        self.rename_btn.clicked.connect(self.rename_selection)
+        search_row.addWidget(self.rename_btn)
         tl.addLayout(search_row)
 
         self.model = ResultModel()
@@ -568,6 +470,9 @@ class MainWindow(QMainWindow):
         for w in (self.view_filter, self.rule_filter, self.search):
             w.blockSignals(True)
         self.view_filter.setCurrentIndex(max(0, self.view_filter.findData(saved["view"])))
+        self.scan_filter.blockSignals(True)
+        self.scan_filter.setCurrentIndex(max(0, self.scan_filter.findData(saved["scan"])))
+        self.scan_filter.blockSignals(False)
         if saved["rule"]:
             self.rule_filter.addItem("", saved["rule"])     # libellé posé par reevaluate()
         self.search.setText(saved["search"])
@@ -580,7 +485,7 @@ class MainWindow(QMainWindow):
     def _filters(self):
         header = self.table.horizontalHeader()
         return {"view": self.view_filter.currentData(), "rule": self.rule_filter.currentData() or "",
-                "search": self.search.text(), "tags": dict(self.tag_filter.state),
+                "scan": self.scan_filter.currentData(), "search": self.search.text(), "tags": dict(self.tag_filter.state),
                 "sort": header.sortIndicatorSection(), "descending": header.sortIndicatorOrder() == Qt.DescendingOrder}
 
     # --- Critères ---
@@ -598,6 +503,10 @@ class MainWindow(QMainWindow):
             self.config["rules"]["custom"].append(d.rule)
             self._add_custom_row(d.rule)
             self.rules_changed()
+
+    def edit_fix_rules(self):
+        if FixRulesDialog(self, self.config["fix_rules"]).exec():
+            self.save_config()
 
     def edit_custom(self, rid):
         custom = self.config["rules"]["custom"]
@@ -646,10 +555,15 @@ class MainWindow(QMainWindow):
         self.refresh()
 
     # --- Résultats ---
+    def scan_chosen(self):
+        """On cherche parmi tous les fichiers, pas seulement les non conformes ; l'affichage reste modifiable ensuite."""
+        if self.scan_filter.currentData() and self.view_filter.currentData() == "bad":
+            self.view_filter.setCurrentIndex(self.view_filter.findData("all"))
+
     def refresh(self):
         selected = self._media_at(self.table.currentIndex())
         view, rid = self.view_filter.currentData(), self.rule_filter.currentData()
-        needle = rules.fold(self.search.text().strip())
+        needle, scan = rules.fold(self.search.text().strip()), self.scan_filter.currentData()
         rows = []
         for path, m in self.medias.items():
             issues = (self.hidden if view == "ignored" else self.issues).get(path, [])
@@ -658,6 +572,8 @@ class MainWindow(QMainWindow):
             if not issues and (view != "all" or rid):
                 continue
             if view == "recent" and not m.get("status"):
+                continue
+            if scan and not rules.has_scan(m, scan):
                 continue
             if self.tag_filter.state and not self.tag_filter.accepts(arr.tags(m)):
                 continue
@@ -684,7 +600,8 @@ class MainWindow(QMainWindow):
         if self.thread:
             return
         if not self.medias:
-            self.status.setText("Choisissez un dossier puis lancez un scan.")
+            self.status.setText("Aucun fichier connu ici : lancez un scan." if self.loaded_scope and self.loaded_scope[0]
+                                else "Choisissez un dossier puis lancez un scan.")
             return
         bad = sum(1 for i in self.issues.values() if i)
         text = f"{bad} non conforme(s) sur {len(self.medias)} · {self.model.rowCount()} affiché(s)"
@@ -699,6 +616,10 @@ class MainWindow(QMainWindow):
                 text += f", {len(s['errors'])} emplacement(s) inaccessible(s)"
             if s["stopped"]:
                 text += " (interrompu)"
+        elif not self.config["all"]:
+            known = find(self.config["libraries"], self.current_root())
+            if known and date_text(known["scanned"]):
+                text += f"   |   Dernier scan le {date_text(known['scanned'])}"
         self.status.setText(text)
 
     def _media_at(self, index):
@@ -731,8 +652,8 @@ class MainWindow(QMainWindow):
                             + self.arr_html(media))
         self.tracks.setRowCount(len(media["tracks"]))
         for r, t in enumerate(media["tracks"]):
-            extra = (f"{t['width']}×{t['height']}" if t["type"] == "video"
-                     else rules.audio_text(t) if t["type"] == "audio" else "")
+            extra = (rules.video_text(t) if t["type"] == "video"
+                     else rules.audio_text(t) if t["type"] == "audio" else rules.lines_text(t))
             values = (rules.KIND_LABEL[t["type"]], t["n"], rules.norm_lang(t["lang"]) or "—",
                       t["title"], t["codec"], rules.flags_text(t), extra)
             for c, v in enumerate(values):
@@ -763,6 +684,7 @@ class MainWindow(QMainWindow):
         self.fill_ignore_menu(menu.addMenu("Ignorer"))
         if self.arr.contexts and not self.thread:
             menu.addAction("Modifier les tags…", lambda: self.edit_tags(True))
+            menu.addAction("Renommer via Radarr/Sonarr…", self.rename_selection)
         menu.addAction("Afficher dans l'Explorateur", lambda: self.reveal(media))
         menu.addAction("Copier le chemin", lambda: QApplication.clipboard().setText(media["path"]))
         page, torrent = arr.page_url(media), arr.torrent_url(media)
@@ -832,11 +754,95 @@ class MainWindow(QMainWindow):
         text = self.path.text().strip().strip('"')
         return normalize(text) if text else ""
 
+    def current_scopes(self):
+        """[(dossier, sous-dossiers)] affichés et scannés."""
+        if self.config["all"]:
+            return scopes(self.config["libraries"])
+        root = self.current_root()
+        return [(root, self.recursive.isChecked())] if root else []
+
+    def list_libraries(self):
+        box, libraries, root = self.library_box, self.config["libraries"], self.current_root()
+        box.clear()
+        for x in libraries:
+            box.addItem(x["name"], x["path"])
+            box.setItemData(box.count() - 1, x["path"], Qt.ToolTipRole)
+        if len(libraries) > 1:
+            box.addItem("Toutes les bibliothèques", ALL)
+        known = find(libraries, root)
+        if self.config["all"]:
+            current = box.findData(ALL)
+        elif known:
+            current = libraries.index(known)
+        else:
+            box.insertItem(0, "Autre dossier" if root else "Aucune bibliothèque", None)
+            current = 0
+        box.insertSeparator(box.count())
+        box.addItem("Gérer les bibliothèques…", MANAGE)
+        box.setCurrentIndex(max(0, current))
+        self.recursive.setEnabled(not self.thread and not self.config["all"])
+        self.path.setPlaceholderText(f"{len(libraries)} dossiers affichés ensemble" if self.config["all"] else PATH_HINT)
+
+    def choose_library(self, index):
+        key = self.library_box.itemData(index)
+        if key == MANAGE:
+            self.list_libraries()       # remet la bibliothèque affichée dans la liste
+            self.manage_libraries()
+        elif key == ALL:
+            self.config["all"] = True
+            self.path.clear()
+            self.load_library()
+        elif key:
+            self.recursive.blockSignals(True)
+            self.recursive.setChecked(find(self.config["libraries"], key)["recursive"])
+            self.recursive.blockSignals(False)
+            self.path.setText(key)
+            self.load_library()
+
+    def manage_libraries(self):
+        old = self.config["libraries"]
+        lib = Library(self.db_path)
+        counts = {x["path"]: lib.count(x["path"], x["recursive"]) for x in old}
+        lib.close()
+        d = LibrariesDialog(self, old, counts)
+        if d.exec():
+            self.set_libraries(d.libraries)
+
+    def set_libraries(self, libraries):
+        gone = [x for x in self.config["libraries"] if not find(libraries, x["path"])]
+        lib = Library(self.db_path)
+        for x in gone:
+            lib.forget(x["path"], x["recursive"], [(k["path"], k["recursive"]) for k in libraries])
+        lib.close()
+        self.config["libraries"] = libraries
+        root = self.current_root()
+        known = find(libraries, root)
+        if known:
+            self.recursive.blockSignals(True)
+            self.recursive.setChecked(known["recursive"])
+            self.recursive.blockSignals(False)
+        elif find(gone, root) or self.config["all"] and len(libraries) < 2:
+            self.config["all"] = False
+            self.path.setText(libraries[0]["path"] if libraries else "")
+        self.load_library(force=True)
+
+    def open_path(self):
+        """Entrée : affiche un dossier déjà connu ; ne scanne que s'il ne l'est pas."""
+        self.load_library()
+        if not self.medias:
+            self.toggle_scan()
+
     def load_library(self, force=False):
         """Affiche ce qui est déjà connu pour ce dossier, sans rien relire."""
         if self.thread:
             return
-        scope = (self.current_root(), self.recursive.isChecked())
+        root = self.current_root()
+        if root:
+            self.config["all"] = False
+        known = find(self.config["libraries"], root)
+        if known:
+            known["recursive"] = self.recursive.isChecked()
+        scope = self.current_scopes()
         if scope == self.loaded_scope and not force:
             return
         if not force:
@@ -844,10 +850,12 @@ class MainWindow(QMainWindow):
             self.changes_btn.hide()
         self.loaded_scope = scope
         medias = []
-        if scope[0]:
+        if scope:
             lib = Library(self.db_path)
-            medias = lib.load(*scope)
+            for s in scope:
+                medias += lib.load(*s)
             lib.close()
+        self.list_libraries()
         self.arr.attach_all(medias)
         self.medias = {m["path"]: m for m in medias}
         self.save_config()
@@ -879,7 +887,7 @@ class MainWindow(QMainWindow):
             self.status.setText("Arrêt en cours…")
             return
         root = self.current_root()
-        if not root or not os.path.exists(root):
+        if not self.config["all"] and not (root and os.path.exists(root)):
             QMessageBox.warning(self, "Chemin introuvable", f"Ce chemin n'existe pas ou n'est pas accessible :\n{root or '(vide)'}")
             return
         ffprobe = find_tool("ffprobe")
@@ -890,7 +898,7 @@ class MainWindow(QMainWindow):
         self.changes_btn.hide()
         self._set_scanning(True)
         self.status.setText("Recherche des fichiers…")
-        self.thread = ScanThread(root, self.recursive.isChecked(), self.reread.isChecked(),
+        self.thread = ScanThread(self.current_scopes(), self.reread.isChecked(),
                                  ffprobe, find_tool("mkvmerge"), self.db_path, self)
         self.thread.batch.connect(self.on_batch)
         self.thread.done.connect(self.on_done)
@@ -899,8 +907,9 @@ class MainWindow(QMainWindow):
     def _set_scanning(self, on):
         self.scan_btn.setText("Arrêter" if on else "Scanner")
         self.scan_btn.setEnabled(True)
-        for w in (self.path, self.recursive, self.reread, self.arr_btn):
+        for w in (self.library_box, self.path, self.recursive, self.reread, self.arr_btn):
             w.setEnabled(not on)
+        self.recursive.setEnabled(not on and not self.config["all"])
         self.progress.setVisible(on)
         self.progress.setRange(0, 0)
         self.update_fix_button()
@@ -923,12 +932,29 @@ class MainWindow(QMainWindow):
         self.thread = None
         self._set_scanning(False)
         self.last_scan = result
+        if not result["fatal"]:
+            self.remember_scan(result)
         self.changes_btn.setVisible(bool(result["removed"] or result["errors"]))
         self.load_library(force=True)
         if result["fatal"]:
             QMessageBox.critical(self, "Erreur pendant le scan", result["fatal"])
         elif not result["stopped"]:
             self.start_sync()
+
+    def remember_scan(self, result):
+        """Ajoute le dossier scanné aux bibliothèques, sauf s'il est dans l'une d'elles, et date les scans complets."""
+        libraries, scanned = self.config["libraries"], self.current_scopes()
+        for path, sub in scanned:
+            inside = any(x["recursive"] and in_scope(path, x["path"], True) for x in libraries)
+            if not find(libraries, path) and not inside and os.path.isdir(path):
+                libraries.append(new_library(libraries, path, sub))
+        if not result["stopped"]:
+            now = datetime.now().isoformat(timespec="seconds")
+            for x in libraries:
+                covered = any(in_scope(x["path"], p, True) if sub else find([x], p) and not x["recursive"]
+                              for p, sub in scanned)
+                if covered and not any(in_scope(x["path"], e, True) for e in result["errors"]):
+                    x["scanned"] = now
 
     def show_changes(self):
         s = self.last_scan
@@ -1033,6 +1059,51 @@ class MainWindow(QMainWindow):
             box.setTextFormat(Qt.PlainText)
             box.open()
 
+    def rename_selection(self):
+        medias = self.selected_medias()
+        if self.thread or not medias or not self.arr.contexts:
+            return
+        d = RenameDialog(self, medias, self.config["arr"])
+        if d.exec():
+            self.start_rename(d.jobs())
+        d.deleteLater()
+
+    def start_rename(self, rows):
+        if self.thread or not rows:
+            return
+        self.thread = RenameThread(rows, self.config["arr"], self.db_path, self)
+        self._set_scanning(True)
+        self.thread.progress.connect(self.on_rename_progress)
+        self.thread.done.connect(self.on_rename_done)
+        self.thread.start()
+
+    def on_rename_progress(self, i, total, name):
+        self.progress.setRange(0, total)
+        self.progress.setValue(i)
+        if self.scan_btn.isEnabled():
+            self.status.setText(f"Renommage {i + 1} / {total} · {name}")
+
+    def on_rename_done(self, result):
+        self.thread.wait()
+        self.thread.deleteLater()
+        self.thread = None
+        self._set_scanning(False)
+        for old, new, media, server_path in result["renamed"]:
+            media["arr"]["file"]["path"] = server_path
+            self.ignored.renamed(old, new)
+        self.ignored.save()
+        self.arr.save()
+        self.arr.configure(self.config["arr"])
+        self.load_library(force=True)
+        self.status.setText(f"{len(result['renamed'])} fichier(s) renommé(s)" + (" (interrompu)" if result["stopped"] else ""))
+        notes = result["failed"] + [f"{os.path.basename(p)} : {e}" for p, e in result["errors"][:10]]
+        if len(result["errors"]) > 10:
+            notes.append(f"… et {len(result['errors']) - 10} autre(s)")
+        if notes:
+            box = QMessageBox(QMessageBox.Warning, "Renommage", "\n".join([self.status.text(), "", *notes]), QMessageBox.Ok, self)
+            box.setTextFormat(Qt.PlainText)
+            box.open()
+
     def arr_html(self, media):
         """Release d'origine et explication des écarts, pour le panneau de détails."""
         link, e = media.get("arr"), report.escape
@@ -1079,6 +1150,7 @@ class MainWindow(QMainWindow):
         n = len(self.table.selectionModel().selectedRows())
         self.fix_btn.setText(f"Corriger ({n})…" if n > 1 else "Corriger…")
         self.fix_btn.setEnabled(n > 0 and self.can_fix())
+        self.rename_btn.setEnabled(n > 0 and bool(self.arr.contexts) and not self.thread)
         self.tags_btn.setEnabled(self.model.rowCount() > 0 and not self.thread)
         self.ignore_btn.setEnabled(any(self.issues.get(m["path"]) or self.hidden.get(m["path"])
                                        for m in self.selected_medias()))
@@ -1111,14 +1183,17 @@ class MainWindow(QMainWindow):
             return
         mkv_ok = bool(tools["mkvmerge"] and tools["mkvpropedit"])
         if len(medias) == 1:
-            dialog = EditDialog(self, medias[0], self.issues.get(medias[0]["path"], []), mkv_ok)
+            dialog = EditDialog(self, medias[0], self.issues.get(medias[0]["path"], []), mkv_ok,
+                                self.config["fix_rules"])
         else:
             texts = self.config["rules"]["builtin"]["name_contains"]["params"]["texts"]
-            dialog = BatchFixDialog(self, medias, texts, mkv_ok)
+            dialog = BatchFixDialog(self, medias, texts, mkv_ok, self.config["fix_rules"], self.config["batch"])
             if busy:
                 dialog.note += f" {busy} fichier(s) déjà en cours ou en attente, laissés de côté."
                 dialog.update_preview()
-        if dialog.exec():
+        accepted = dialog.exec()
+        self.save_config()      # les règles ont pu être modifiées depuis la fenêtre
+        if accepted:
             self.start_fix(dialog.jobs(), tools, dialog.keep_backup(), dialog.skip_hardlinks())
 
     def start_fix(self, jobs, tools, keep_backup, skip_hardlinks):
@@ -1219,7 +1294,7 @@ class MainWindow(QMainWindow):
             if kind == "csv":
                 report.export_csv(path, rows)
             else:
-                report.export_html(path, rows, self.current_root(), len(self.medias))
+                report.export_html(path, rows, self.current_root() or "Toutes les bibliothèques", len(self.medias))
         except OSError as e:
             QMessageBox.critical(self, "Export impossible", f"{e.strerror or e}\n{path}")
             return

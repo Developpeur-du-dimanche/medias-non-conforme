@@ -36,7 +36,7 @@ class Bitrate(unittest.TestCase):
         win.reevaluate()
         win.table.selectRow(0)
         shown = [win.tracks.item(r, 6).text() for r in range(win.tracks.rowCount())]
-        self.assertEqual(shown, ["64×64", "6 canaux · 448 kb/s"])
+        self.assertEqual(shown, ["64×64 · progressif", "6 canaux · 448 kb/s"])
 
 
 if __name__ == "__main__":

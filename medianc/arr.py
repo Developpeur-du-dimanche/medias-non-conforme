@@ -7,6 +7,7 @@ import http.client
 import json
 import os
 import re
+import time
 import unicodedata
 import urllib.error
 import urllib.parse
@@ -265,7 +266,7 @@ def sync(client, previous=None, progress=lambda text: None, stopped=lambda: Fals
             "synced": datetime.now().isoformat(timespec="seconds")}
 
 
-# --- Modification des tags (seule écriture faite dans Radarr/Sonarr) ---------
+# --- Modification des tags ----------------------------------------------------
 
 def new_tag_result():
     return {"tags": {}, "changed": set(), "gone": 0, "created": []}
@@ -307,6 +308,79 @@ def apply_tags(client, items, add, remove, out, progress=lambda text: None, stop
         targets = [n for n, has in live.items() if (set(tags) - has if action == "add" else has & set(tags))]
         if targets:
             edit(action, tags, targets)
+
+
+# --- Renommage par Radarr/Sonarr ----------------------------------------------
+
+COMMAND_WAIT = 120  # secondes laissées au serveur : la commande peut attendre derrière une autre tâche
+
+
+def rename_preview(client, owners, progress=lambda text: None, stopped=lambda: False):
+    """owners : {fiche: [médias]}. Produit (média, {"id", "old", "new"}), ou (média, None) si son nom convient déjà.
+
+    Les chemins sont relatifs au dossier du film ou de la série. Rien n'est modifié."""
+    app, _ = client.status()
+    movies = app == "Radarr"
+    if client.get("config/naming").get("renameMovies" if movies else "renameEpisodes") is False:
+        raise ArrError(f"le renommage est désactivé dans {app} (Settings → Media Management)")
+    for i, (owner, medias) in enumerate(owners.items(), 1):
+        if stopped():
+            raise Stopped
+        progress(f"{app} : noms proposés, {i} / {len(owners)}")
+        found = [{"id": r["movieFileId" if movies else "episodeFileId"], "old": r["existingPath"], "new": r["newPath"]}
+                 for r in client.get("rename", **{"movieId" if movies else "seriesId": owner})]
+        for m in medias:
+            parts = _parts(m["path"])
+            # Le chemin entier doit concorder : l'identifiant seul pourrait désigner un autre fichier.
+            yield m, next((r for r in found if parts[-len(_parts(r["old"])):] == _parts(r["old"])), None)
+
+
+def rename_files(client, owner, renames, stopped=lambda: False):
+    """Fait renommer ces fichiers d'une même fiche ; [(chemin vu du serveur, erreur ou "")], dans l'ordre."""
+    app, _ = client.status()
+    movies = app == "Radarr"
+    command = client.send("POST", "command", {"name": "RenameFiles", "movieId" if movies else "seriesId": owner,
+                                              "files": [r["id"] for r in renames]})
+    end = time.monotonic() + COMMAND_WAIT
+    while command.get("status") in ("queued", "started") and time.monotonic() < end and not stopped():
+        time.sleep(0.3)
+        command = client.get(f"command/{command['id']}")
+    pending = command.get("status") in ("queued", "started")
+    out = []
+    for r in renames:
+        # Le serveur dit « completed » même si un fichier n'a pas pu être renommé : on relit son chemin.
+        path = client.get(f"{'moviefile' if movies else 'episodefile'}/{r['id']}").get("path") or ""
+        if re.split(r"[\\/]+", path)[-1] == re.split(r"[\\/]+", r["new"])[-1]:
+            out.append((path, ""))
+        elif pending:
+            out.append((path, f"{app} n'a pas encore terminé, il peut le renommer plus tard : relancez un scan"))
+        else:
+            out.append((path, f"{app} n'a pas renommé ce fichier (voir ses journaux)"))
+    return out
+
+
+def local_path(path, rename):
+    """Chemin local après renommage : seule la partie sous le dossier du film ou de la série change."""
+    for _ in _parts(rename["old"]):
+        path = os.path.dirname(path)
+    return os.path.join(path, *re.split(r"[\\/]+", rename["new"]))
+
+
+def rename_effect(media, new):
+    """(vrai si le nom perd un custom format qu'il devrait garder, description des changements)"""
+    ctx, f = media["arr"]["ctx"], media["arr"]["file"]
+    new = re.split(r"[\\/]+", new)[-1]
+
+    def written(name):  # sans format attendu, tous ceux du nom et du profil sont « en trop »
+        c = ctx.compare(name, {**f, "release": "-", "formats": []})
+        return set(c["extra"]) if c else set()
+    before, after, wanted = written(media["name"]), written(new), ctx.compare(new, f)
+    lost = before - after
+    if wanted:
+        lost &= set(wanted["expected"])
+    parts = [("perd", lost), ("retire", before - after - lost), ("ajoute", after - before),
+             ("manque encore", set(wanted["missing"]) - lost if wanted else set())]
+    return bool(lost), " ; ".join(f"{text} {', '.join(sorted(names))}" for text, names in parts if names)
 
 
 # --- Comparaison avec le nom du fichier --------------------------------------

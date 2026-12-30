@@ -63,6 +63,56 @@ def _bitrate(stream, tags):
     return _num(stream.get("bit_rate"), int) or _num(stats, int)
 
 
+def video_scan(stream, path, ffprobe):
+    """"progressive", "interlaced", ou "" si inconnu, d'après ce que le fichier déclare (l'image n'est pas examinée)."""
+    order = stream.get("field_order", "unknown")
+    if order != "unknown":
+        return "progressive" if order == "progressive" else "interlaced"
+    # Rarement indiqué pour le HEVC : la première image décodée le dit.
+    try:
+        _, data, _ = _run_json([ffprobe, "-v", "error", "-print_format", "json", "-select_streams", str(stream["index"]),
+                                "-read_intervals", "%+#1", "-show_entries", "frame=interlaced_frame", path])
+    except (subprocess.TimeoutExpired, OSError):
+        return ""
+    flag = next((f["interlaced_frame"] for f in data.get("frames", []) if "interlaced_frame" in f), None)
+    return "" if flag is None else "interlaced" if flag else "progressive"
+
+
+def subtitle_lines(stream, count=None):
+    """Nombre de répliques, None si inconnu. mkvmerge l'enregistre dans ses statistiques, comme le débit."""
+    tags = {k.lower(): v for k, v in stream.get("tags", {}).items()}
+    stats = next((v for k, v in tags.items() if k == "number_of_frames" or k.startswith("number_of_frames-")), 0)
+    n = _num(count, int) or _num(stream.get("nb_frames"), int) or _num(stats, int)
+    if stream.get("codec_name") in ("hdmv_pgs_subtitle", "mov_text"):
+        n = (n + 1) // 2    # chaque réplique y est suivie d'un effacement
+    return n or None
+
+
+def read_lines(path, ffprobe, count=False, stopped=lambda: False):
+    """Nombre de lignes de chaque sous-titre, sans relire le reste. count : parcourt tout le fichier pour les compter.
+    None si interrompu ou illisible."""
+    cmd = [ffprobe, "-v", "error", "-print_format", "json", "-show_streams", "-select_streams", "s"]
+    try:
+        p = subprocess.Popen(cmd + ["-count_packets"] * count + [path], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL, creationflags=_NO_WINDOW)
+    except OSError:
+        return None
+    while True:
+        try:
+            out, _ = p.communicate(timeout=0.2)
+            break
+        except subprocess.TimeoutExpired:
+            if stopped():
+                p.kill()
+                p.communicate()
+                return None
+    try:
+        streams = json.loads(out.decode("utf-8", "replace") or "{}").get("streams", [])
+    except ValueError:
+        return None
+    return [subtitle_lines(s, s.get("nb_read_packets")) for s in streams]
+
+
 def probe(path, size, ffprobe, mkvmerge=None):
     p = Path(path)
     media = {
@@ -109,6 +159,8 @@ def probe(path, size, ffprobe, mkvmerge=None):
             "flags": flags,
             "channels": _num(s.get("channels"), int),
             "bitrate": _bitrate(s, tags) if kind == "audio" else 0,
+            **({"lines": subtitle_lines(s)} if kind == "subtitle" else {}),
+            **({"scan": video_scan(s, str(p), ffprobe)} if kind == "video" else {}),
             "width": _num(s.get("width"), int),
             "height": _num(s.get("height"), int),
         })

@@ -20,6 +20,7 @@ from functools import lru_cache
 
 from PySide6.QtCore import QThread, Signal
 
+from . import fixrules
 from .languages import input_error, is_known
 from .library import Library
 from .probe import _NO_WINDOW, FLAGS, MEDIA_EXTS, _run_json, probe
@@ -116,7 +117,8 @@ def clean_name(media, texts):
 
 
 def propose(media, opts):
-    """opts : name_texts, audio_lang, sub_lang, title_flags, one_default, regions, convert (vide/False = inactif)."""
+    """opts : name_texts, audio_lang, sub_lang, title_flags, one_default, regions, convert (vide/False = inactif),
+    rules (règles de correction, appliquées en dernier)."""
     change = {"name": None, "edits": {}, "remove": set(), "add": []}
     if opts.get("name_texts"):
         change["name"] = clean_name(media, opts["name_texts"])
@@ -146,6 +148,10 @@ def propose(media, opts):
                 v["flags"].remove("default")
             if kind == "audio" and group and not defaults:
                 group[0]["flags"].append("default")
+    if opts.get("rules"):
+        kept = [{**t, **target[t["type"], t["n"]]} for t in media["tracks"] if t["type"] != "video"]
+        target, change["remove"], _ = fixrules.apply(kept, opts["rules"])
+        target = {k: v for k, v in target.items() if k not in change["remove"]}
     change["edits"] = diff(media, target)
     return change
 

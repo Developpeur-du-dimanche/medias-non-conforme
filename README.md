@@ -28,7 +28,24 @@ git push origin v1.0.0
   « Tout relire » force la lecture complète.
 - Changer un critère recalcule les résultats immédiatement, sans scan.
 - Les filtres (affichage, critère, tags, recherche) et le tri sont conservés d'une ouverture à l'autre.
+- Le filtre **Toutes les vidéos** ne garde que les vidéos entrelacées, progressives ou de balayage inconnu. Un fichier à
+  plusieurs vidéos apparaît dès que l'une d'elles correspond. Le critère « Vidéo entrelacée » (désactivé au départ) les
+  signale comme problème, et « Balayage » est disponible dans les critères personnalisés sur une piste vidéo.
+- Le balayage est celui que le fichier déclare : une vidéo mal étiquetée (images progressives marquées entrelacées, ou
+  l'inverse) n'est pas détectée.
 - L'export (HTML ou CSV) contient les problèmes affichés, filtres compris.
+
+### Bibliothèques
+
+La liste en haut à gauche passe d'un dossier déjà scanné à un autre, sans rescanner.
+
+- Un dossier scanné y est ajouté automatiquement, sauf s'il est à l'intérieur d'une bibliothèque existante.
+- **Toutes les bibliothèques** les affiche ensemble ; **Scanner** les met alors toutes à jour. Un dossier inaccessible
+  est signalé et ce qu'on en connaît est conservé.
+- **Gérer les bibliothèques…** : ajouter, renommer, retirer. Retirer une bibliothèque ne touche pas aux fichiers.
+- Entrée dans le champ du dossier affiche ce qui est connu, et ne lance un scan que si rien ne l'est.
+- Un fichier déjà lu sous un autre chemin (même nom, taille et date) n'est pas relu : on peut déplacer un dossier ou
+  changer de lecteur réseau.
 
 ## Ignorer un problème
 
@@ -83,8 +100,11 @@ se fait à l'enregistrement puis après chaque scan ; elle ne fait que lire.
   inclus (✓), et aucun des tags exclus (✕).
 - **Modifier les tags…** ajoute, retire ou crée des tags dans Radarr/Sonarr, sur tous les fichiers affichés (donc
   filtrés par critère, tag ou recherche) ou sur la sélection. Case cochée : tag partout ; décochée : nulle part ;
-  grisée : inchangé. C'est la seule écriture faite dans Radarr/Sonarr, et elle ne touche que les tags. Un tag de série
-  vaut pour toute la série. Renommer ou supprimer un tag se fait dans Radarr/Sonarr.
+  grisée : inchangé. Seuls les tags sont touchés. Un tag de série vaut pour toute la série. Renommer ou supprimer un tag se fait dans Radarr/Sonarr.
+- **Renommer via Radarr…** (bouton ou clic droit) fait renommer les fichiers sélectionnés par Radarr/Sonarr, selon son
+  format de nommage, après un aperçu. Radarr calcule les custom formats à partir de ce qu'il sait du fichier, pas
+  toujours de la release d'origine : la dernière colonne indique ceux que le nom perdrait, et ces fichiers ne sont pas
+  cochés d'office. Le renommage doit être activé dans Radarr/Sonarr, et le fichier connu sous son nom actuel.
 - Les fichiers sont associés par leur nom, les dossiers parents départageant les homonymes : les chemins Docker/NAS
   peuvent différer. À défaut, un film est associé par le nom de son dossier, même si Radarr le croit sans fichier.
   Le critère « Radarr à actualiser » liste ces cas. Un doublon dont l'autre exemplaire est suivi reste « non suivi ».
@@ -111,6 +131,25 @@ Sélectionner un ou plusieurs fichiers puis **Corriger…**. Rien n'est écrit a
 - Pendant une correction, **Corriger…** reste utilisable : la suivante attend son tour. Le bouton « N en attente », en
   bas, permet d'en retirer. **Arrêter** interrompt la correction en cours et vide la file.
 - Historique : `%LOCALAPPDATA%\MediaNonConforme\corrections.jsonl`.
+
+### Règles de correction
+
+Bouton **Règles de correction…** (sous les critères) ou **Gérer les règles…** dans la fenêtre de correction. Une règle
+s'écrit « si une piste remplit ces conditions, alors faire ceci ».
+
+- **Corriger…** applique les règles cochées et préremplit la fenêtre ; les cases proposées sont surlignées. On peut
+  changer n'importe quelle case : une saisie à la main l'emporte sur les règles.
+- Les règles cochées dans la fenêtre le restent pour les corrections suivantes (**Tout cocher** les active toutes). Les
+  options de la correction par lot sont reprises aussi, telles qu'à la dernière correction lancée.
+- Conditions : titre, langue, codec, flags, canaux, nombre de lignes d'un sous-titre (ou % de la plus longue de même
+  langue), nombre de pistes de même langue et rang parmi elles.
+- Actions : langue, titre (`{langue}`, `{code}`, `{codec}`, `{canaux}`, `{lignes}`, `{titre}` sont remplacés), texte à
+  retirer du titre, flags, seule piste par défaut, suppression. La dernière piste audio n'est jamais supprimée.
+- Les règles s'appliquent de haut en bas, chacune sur le résultat des précédentes. Des exemples désactivés sont fournis.
+- Le nombre de lignes vient des statistiques de mkvmerge. Il est lu à l'ouverture pour les fichiers déjà scannés ; s'il
+  manque dans le fichier, **Compter les lignes** le calcule en lisant tout le fichier (un fichier à la fois).
+  Il est approximatif pour les PGS. Dans un critère personnalisé, il faut d'abord « Tout relire ».
+- Le titre des pistes d'un MP4 n'est pas lu : une règle sur le titre l'y croit vide.
 
 Extensions analysées : voir `MEDIA_EXTS` dans `medianc/probe.py`.
 
