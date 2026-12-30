@@ -50,11 +50,16 @@ class _FixDialog(QDialog):
         panel = QWidget(enabled=enabled)
         lay = QVBoxLayout(panel)
         lay.setContentsMargins(0, 0, 0, 0)
-        lay.addWidget(QLabel("Règles de correction"))
+        head = QHBoxLayout()
+        head.addWidget(QLabel("Règles de correction"), 1)
+        self.all_btn = QPushButton(autoDefault=False)
+        self.all_btn.clicked.connect(self.toggle_all)
+        head.addWidget(self.all_btn)
+        lay.addLayout(head)
         self.rule_list = QListWidget(wordWrap=True)
         self.rule_list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        self.rule_list.setToolTip("Cocher ou décocher ici ne vaut que pour cette correction")
-        self.rule_list.itemChanged.connect(lambda _: self.rules_changed())
+        self.rule_list.setToolTip("Les règles cochées le restent pour les prochaines corrections")
+        self.rule_list.itemChanged.connect(lambda _: self._remember_rules())
         lay.addWidget(self.rule_list, 1)
         self.lines_info = QLabel(objectName="dim", wordWrap=True, visible=False)
         lay.addWidget(self.lines_info)
@@ -72,9 +77,28 @@ class _FixDialog(QDialog):
             item.setToolTip(fixrules.describe_rule(r))
             item.setCheckState(Qt.Checked if r["enabled"] else Qt.Unchecked)
         self.rule_list.blockSignals(False)
+        self._update_all_btn()
+
+    def _update_all_btn(self):
+        self.all_btn.setText("Tout décocher" if self.fix_rules and all(r["enabled"] for r in self.fix_rules) else "Tout cocher")
+        self.all_btn.setEnabled(bool(self.fix_rules))
+
+    def _remember_rules(self):
+        """Les coches sont celles de la configuration, enregistrée à la fermeture de la fenêtre."""
+        for i, r in enumerate(self.fix_rules):
+            r["enabled"] = self.rule_list.item(i).checkState() == Qt.Checked
+        self._update_all_btn()
+        self.rules_changed()
+
+    def toggle_all(self):
+        on = not all(r["enabled"] for r in self.fix_rules)
+        for r in self.fix_rules:
+            r["enabled"] = on
+        self._fill_rules()
+        self.rules_changed()
 
     def checked_rules(self):
-        return [r for i, r in enumerate(self.fix_rules) if self.rule_list.item(i).checkState() == Qt.Checked]
+        return [r for r in self.fix_rules if r["enabled"]]
 
     def show_hits(self, hits):
         """hits : {id de règle: texte affiché après son nom}"""
@@ -475,11 +499,12 @@ class EditDialog(_FixDialog):
 
 
 class BatchFixDialog(_FixDialog):
-    def __init__(self, parent, medias, name_texts, mkv_ok, fix_rules=()):
+    def __init__(self, parent, medias, name_texts, mkv_ok, fix_rules=(), saved=None):
         super().__init__(parent)
         self.setWindowTitle(f"Corriger {len(medias)} fichiers")
         self.resize(1320, 740)
         self.medias, self._jobs = medias, []
+        self.saved = {} if saved is None else saved     # options de la dernière correction : {clé: [cochée, texte]}
         lay = QVBoxLayout(self)
         grid = QGridLayout()
         grid.setColumnStretch(1, 1)
@@ -533,6 +558,12 @@ class BatchFixDialog(_FixDialog):
         self.opts["convert"][0].setEnabled(mkv_ok and any(map(fixer.convertible, medias)))
         self.opts["convert"][0].toggled.connect(lambda: self._show_backup())
         self.note = "" if mkv_ok else NO_MKVTOOLNIX
+        for k, (box, edit) in self.opts.items():
+            if k in self.saved and box.isEnabled():
+                box.setChecked(self.saved[k][0])
+                if edit and k != "name_texts":      # ce texte-là vient du critère sur le nom
+                    edit.setText(self.saved[k][1])
+        self.timer.stop()
         self.update_preview()
 
     def values(self):
@@ -604,6 +635,8 @@ class BatchFixDialog(_FixDialog):
         if len(self._jobs) > PREVIEW_MAX and QMessageBox.question(
                 self, "Confirmer", f"Modifier {len(self._jobs)} fichiers ?") != QMessageBox.Yes:
             return
+        self.saved.update({k: [box.isChecked(), edit.text().strip() if edit and k != "name_texts" else ""]
+                           for k, (box, edit) in self.opts.items() if box.isEnabled()})
         super().accept()
 
     def jobs(self):

@@ -204,6 +204,36 @@ class Windows(unittest.TestCase):
         self.assertEqual(len(rules.tracks(self.media("D.mkv"), "audio")), 1)
         self.assertTrue((self.root / "D.mkv.bak").exists())
 
+    def test_remembered(self):
+        """Règles et options cochées une fois : déjà cochées à la correction suivante."""
+        for n in ("F.mkv", "G.mkv"):
+            make(self.root / n, [("und", "default", "")])
+        self.open()
+        medias, mine, saved = list(self.win.medias.values()), self.rules(), {}
+        d = BatchFixDialog(self.win, medias, "x", True, mine, saved)
+        self.assertEqual(d.all_btn.text(), "Tout cocher")
+        d.all_btn.click()
+        self.assertEqual(d.all_btn.text(), "Tout décocher")
+        d.rule_list.item(1).setCheckState(Qt.Unchecked)
+        d.opts["audio_lang"][0].setChecked(True)
+        d.opts["audio_lang"][1].setText("fr")
+        d.reject()
+        self.assertEqual(saved, {})
+        d.update_preview()
+        d.timer.stop()
+        d.accept()
+        self.win.config["fix_rules"], self.win.config["batch"] = mine, saved
+        self.win.save_config()
+        config = load_config(self.win.config_path)
+        self.win.config_path.unlink()
+        self.assertEqual([r["enabled"] for r in config["fix_rules"]], [True, False] + [True] * 5)
+        d = BatchFixDialog(self.win, medias, "y", True, config["fix_rules"], config["batch"])
+        self.assertEqual((d.values()["audio_lang"], d.values()["name_texts"], d.values()["convert"]), ("fr", "y", ""))
+        self.assertEqual(len(d.jobs()), 2)
+        self.assertTrue(d.ok.isEnabled())
+        e = EditDialog(self.win, medias[0], [], True, config["fix_rules"])
+        self.assertEqual(len(e.checked_rules()), 6)
+
     def test_config(self):
         make(self.root / "E.mkv", [("fre", "default", "VFF")])
         self.open()

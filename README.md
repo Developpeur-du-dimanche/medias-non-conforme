@@ -118,7 +118,9 @@ Bouton **Règles de correction…** (sous les critères) ou **Gérer les règles
 s'écrit « si une piste remplit ces conditions, alors faire ceci ».
 
 - **Corriger…** applique les règles cochées et préremplit la fenêtre ; les cases proposées sont surlignées. On peut
-  décocher une règle pour ce fichier ou changer n'importe quelle case : une saisie à la main l'emporte sur les règles.
+  changer n'importe quelle case : une saisie à la main l'emporte sur les règles.
+- Les règles cochées dans la fenêtre le restent pour les corrections suivantes (**Tout cocher** les active toutes). Les
+  options de la correction par lot sont reprises aussi, telles qu'à la dernière correction lancée.
 - Conditions : titre, langue, codec, flags, canaux, nombre de lignes d'un sous-titre (ou % de la plus longue de même
   langue), nombre de pistes de même langue et rang parmi elles.
 - Actions : langue, titre (`{langue}`, `{code}`, `{codec}`, `{canaux}`, `{lignes}`, `{titre}` sont remplacés), texte à

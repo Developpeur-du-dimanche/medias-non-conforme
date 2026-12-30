@@ -66,12 +66,13 @@ def data_dir():
 
 def load_config(path):
     config = {"root": "", "recursive": True, "network_copy": True, "arr": [], "filters": {},
-              "fix_rules": fixrules.examples(), "rules": rules.default_config()}
+              "fix_rules": fixrules.examples(), "batch": {}, "rules": rules.default_config()}
     try:
         saved = json.loads(path.read_text("utf-8"))
         config["root"] = str(saved.get("root", ""))
         config["recursive"] = bool(saved.get("recursive", True))
         config["network_copy"] = bool(saved.get("network_copy", True))
+        config["batch"] = {str(k): [bool(on), str(text)] for k, (on, text) in saved.get("batch", {}).items()}
         filters = saved.get("filters", {})
         config["filters"] = {
             "view": str(filters.get("view", "")), "rule": str(filters.get("rule") or ""),
@@ -991,7 +992,7 @@ class MainWindow(QMainWindow):
                                 self.config["fix_rules"])
         else:
             texts = self.config["rules"]["builtin"]["name_contains"]["params"]["texts"]
-            dialog = BatchFixDialog(self, medias, texts, mkv_ok, self.config["fix_rules"])
+            dialog = BatchFixDialog(self, medias, texts, mkv_ok, self.config["fix_rules"], self.config["batch"])
             if busy:
                 dialog.note += f" {busy} fichier(s) déjà en cours ou en attente, laissés de côté."
                 dialog.update_preview()
