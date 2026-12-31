@@ -30,12 +30,17 @@ def audio_text(t):
     return f"{text} · {rate} kb/s" if rate else text
 
 
+def size_text(size):
+    """« 7,42 Go » ou « 540 Mo »."""
+    if size >= 1 << 30:
+        return f"{size / (1 << 30):.2f} Go".replace(".", ",")
+    return f"{max(1, round(size / (1 << 20)))} Mo" if size else "0 Mo"
+
+
 def audio_size(t, duration):
     """« ≈ 540 Mo » d'après le débit et la durée du fichier, ou '' si l'un des deux est inconnu."""
-    size = t.get("bitrate", 0) * duration / 8 / 1048576
-    if not size:
-        return ""
-    return f"≈ {size / 1024:.1f} Go".replace(".", ",") if size >= 1024 else f"≈ {max(1, round(size))} Mo"
+    size = t.get("bitrate", 0) * duration / 8
+    return f"≈ {size_text(size)}" if size else ""
 
 
 def lines_text(t):

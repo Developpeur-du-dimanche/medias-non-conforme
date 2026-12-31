@@ -71,11 +71,11 @@ class ScanThread(QThread):
         lib = Library(db_path, "mkvmerge" if mkvmerge else "ffprobe")
         pool = ThreadPoolExecutor(WORKERS)
 
-        def add(media, status):
+        def add(media, status, mtime):
             nonlocal out, done, last
             result["new"] += status == NEW
             result["modified"] += status == MODIFIED
-            out.append({**media, "status": status})
+            out.append({**media, "status": status, "mtime": mtime})
             done += 1
             if time.monotonic() - last > 0.25:
                 self.batch.emit(out, done, total)
@@ -96,7 +96,7 @@ class ScanThread(QThread):
                     if media and not reread:
                         if status == NEW:   # connu sous un autre chemin
                             lib.put(*f, status, media)
-                        add(media, status)
+                        add(media, status, f[2])
                     else:
                         pending[pool.submit(probe, f[0], f[1], ffprobe, mkvmerge)] = (f, status)
                 if not pending:
@@ -106,7 +106,7 @@ class ScanThread(QThread):
                     f, status = pending.pop(fut)
                     media = fut.result()
                     lib.put(*f, status, media)
-                    add(media, status)
+                    add(media, status, f[2])
             self.batch.emit(out, done, total)
             if not stopped():
                 seen = {f[0] for f in files}

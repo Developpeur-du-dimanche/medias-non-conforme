@@ -35,9 +35,9 @@ class Library:
 
     def load(self, root, recursive):
         out = []
-        for path, status, data in self.db.execute("SELECT path, status, data FROM media ORDER BY path"):
+        for path, status, mtime, data in self.db.execute("SELECT path, status, mtime, data FROM media ORDER BY path"):
             if in_scope(path, root, recursive):
-                out.append({**json.loads(data), "status": status})
+                out.append({**json.loads(data), "status": status, "mtime": mtime})
         return out
 
     def count(self, root, recursive):

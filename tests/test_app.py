@@ -13,12 +13,12 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 TMP = tempfile.TemporaryDirectory()
 os.environ["MEDIANC_DATA"] = os.path.join(TMP.name, "data")
 
-from PySide6.QtCore import QUrl  # noqa: E402
+from PySide6.QtCore import Qt, QUrl  # noqa: E402
 from PySide6.QtWidgets import QMenu  # noqa: E402
 from medianc import report, rules  # noqa: E402
 from medianc.fixdialogs import EditDialog  # noqa: E402
 from medianc.probe import find_tool  # noqa: E402
-from medianc.ui import MainWindow, make_app  # noqa: E402
+from medianc.ui import MainWindow, ResultModel, make_app  # noqa: E402
 
 
 def make(path, audio=(), subs=()):
@@ -128,6 +128,37 @@ class EndToEnd(unittest.TestCase):
             again.table.selectRow(2)
             self.app.processEvents()
             again.grab().save(os.environ["SHOT"])
+
+    def test_5b_size_and_date(self):
+        w, m = MainWindow(), ResultModel
+        w.view_filter.setCurrentIndex(w.view_filter.findData("all"))
+        path = str(self.root / "sub/dup.mkv")
+        st = os.stat(path)
+        self.assertEqual((w.medias[path]["size"], w.medias[path]["mtime"]), (st.st_size, st.st_mtime_ns))
+        self.assertEqual(self.win.medias[path]["mtime"], st.st_mtime_ns)
+        day = 86400 * 10 ** 9
+        base = 1_700_000_000 * 10 ** 9
+        sizes = [9 << 20, 8 << 30, 10 << 20, 12 << 30, 0]           # triés comme du texte, ils seraient en désordre
+        w.medias = {str(i): {**w.medias[path], "path": str(i), "name": str(i), "size": s, "mtime": base + d * day}
+                    for i, (s, d) in enumerate(zip(sizes, (40, 3, 0, 700, 20)))}
+        w.reevaluate()
+        names = lambda: "".join(w.proxy.index(r, 0).data() for r in range(w.proxy.rowCount()))
+        w.table.sortByColumn(m.SIZE, Qt.AscendingOrder)
+        self.assertEqual(names(), "40213")
+        self.assertEqual([w.proxy.index(r, m.SIZE).data() for r in range(5)],
+                         ["0 Mo", "9 Mo", "10 Mo", "8,00 Go", "12,00 Go"])
+        w.table.sortByColumn(m.DATE, Qt.DescendingOrder)
+        self.assertEqual(names(), "30412")
+        self.assertRegex(w.proxy.index(0, m.DATE).data(), r"^\d\d/\d\d/2025 \d\d:\d\d$")
+        w.table.sortByColumn(0, Qt.DescendingOrder)
+        self.assertEqual(names(), "43210")
+        header = w.table.horizontalHeader()
+        self.assertEqual([header.logicalIndex(i) for i in range(8)], [0, m.SIZE, m.DATE, 1, 2, 3, m.TAGS, m.FOLDER])
+        if os.environ.get("SHOT_LIST"):
+            w.show()
+            self.app.processEvents()
+            w.grab().save(os.environ["SHOT_LIST"])
+        w.close()
 
     def test_6_ignore(self):
         w, dup = self.win, str(self.root / "sub/dup.mkv")

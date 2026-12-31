@@ -122,9 +122,18 @@ def remaining(elapsed, fraction):
     return f"environ {minutes // 60} h {minutes % 60:02} restantes" if minutes >= 60 else f"environ {minutes} min restantes"
 
 
+def file_date(media):
+    """Date de modification du fichier, ou '' si elle est inconnue."""
+    try:
+        return datetime.fromtimestamp(media["mtime"] / 1e9).strftime("%d/%m/%Y %H:%M")
+    except (KeyError, OSError, OverflowError, ValueError):
+        return ""
+
+
 class ResultModel(QAbstractTableModel):
-    HEADERS = ["Fichier", "État", "Problèmes", "Critères", "Tags", "Dossier"]
-    TAGS = 4
+    HEADERS = ["Fichier", "État", "Problèmes", "Critères", "Tags", "Dossier", "Taille", "Modifié le"]
+    TAGS, FOLDER, SIZE, DATE = 4, 5, 6, 7   # ajoutées à la fin : le tri enregistré désigne une colonne par son rang
+    RAW = Qt.UserRole                       # valeur à trier : un nombre plutôt que son texte
 
     def __init__(self):
         super().__init__()
@@ -148,6 +157,9 @@ class ResultModel(QAbstractTableModel):
     def data(self, index, role=Qt.DisplayRole):
         media, issues = self.rows[index.row()]
         col = index.column()
+        if role == self.RAW:
+            raw = {2: len(issues), self.SIZE: media["size"], self.DATE: media.get("mtime", 0)}
+            return raw[col] if col in raw else self.data(index)
         if role in (Qt.DisplayRole, Qt.ToolTipRole):
             if col == 0:
                 return media["name"]
@@ -160,9 +172,13 @@ class ResultModel(QAbstractTableModel):
                 return sep.join(dict.fromkeys(i[1] for i in issues))
             if col == self.TAGS:
                 return (", " if role == Qt.DisplayRole else "\n").join(arr.tags(media))
+            if col == self.SIZE:
+                return rules.size_text(media["size"])
+            if col == self.DATE:
+                return file_date(media)
             return media["folder"]
-        if role == Qt.TextAlignmentRole and col == 2:
-            return Qt.AlignCenter
+        if role == Qt.TextAlignmentRole and col in (2, self.SIZE, self.DATE):
+            return Qt.AlignRight | Qt.AlignVCenter if col == self.SIZE else Qt.AlignCenter
         if role == Qt.ForegroundRole:
             if col == 1:
                 return QColor("#7cc48a")
@@ -397,6 +413,7 @@ class MainWindow(QMainWindow):
 
         self.model = ResultModel()
         self.proxy = QSortFilterProxyModel(sortCaseSensitivity=Qt.CaseInsensitive)
+        self.proxy.setSortRole(ResultModel.RAW)
         self.proxy.setSourceModel(self.model)
         self.table = QTableView(sortingEnabled=True, alternatingRowColors=True, showGrid=False, wordWrap=False)
         self.table.setModel(self.proxy)
@@ -406,7 +423,12 @@ class MainWindow(QMainWindow):
         self.table.sortByColumn(0, Qt.AscendingOrder)
         for col, width in enumerate((290, 70, 85, 200, 110)):
             self.table.setColumnWidth(col, width)
-        self.table.horizontalHeader().setSectionResizeMode(5, QHeaderView.Stretch)
+        header = self.table.horizontalHeader()
+        header.setSectionResizeMode(ResultModel.FOLDER, QHeaderView.Stretch)
+        header.setMinimumSectionSize(60)
+        for place, (col, width) in enumerate(((ResultModel.SIZE, 80), (ResultModel.DATE, 130)), 1):
+            self.table.setColumnWidth(col, width)
+            header.moveSection(header.visualIndex(col), place)      # juste après le nom
         self.table.selectionModel().currentRowChanged.connect(self.show_details)
         self.table.selectionModel().selectionChanged.connect(lambda *_: self.update_fix_button())
         self.table.doubleClicked.connect(lambda i: self.reveal(self._media_at(i)))
@@ -644,7 +666,7 @@ class MainWindow(QMainWindow):
         items = listing(self.issues.get(media["path"], []), "ignore", "Ignorer")
         hidden = listing(self.hidden.get(media["path"], []), "restore", "Ne plus ignorer")
         self.detail.setHtml(f"<b>{e(media['name'])}</b>"
-                            f"<div style='color:#9aa0aa'>{media['size'] / 1073741824:.2f} Go · "
+                            f"<div style='color:#9aa0aa'>{rules.size_text(media['size'])} · "
                             f"{media['duration'] / 60:.0f} min</div>"
                             + (f"<ul>{items}</ul>" if items else "<p>Aucun problème.</p>")
                             + (f"<div style='color:#9aa0aa'><p>Ignorés sur ce fichier :</p><ul>{hidden}</ul></div>"

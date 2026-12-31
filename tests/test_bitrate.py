@@ -26,7 +26,7 @@ class Bitrate(unittest.TestCase):
         self.assertEqual(rules.audio_text(t), "6 canaux")
 
     def test_size(self):
-        for rate, duration, text in ((640000, 7200, "≈ 549 Mo"), (4000000, 7200, "≈ 3,4 Go"), (64000, 1, "≈ 1 Mo"),
+        for rate, duration, text in ((640000, 7200, "≈ 549 Mo"), (4000000, 7200, "≈ 3,35 Go"), (64000, 1, "≈ 1 Mo"),
                                      (0, 7200, ""), (640000, 0, "")):
             self.assertEqual(rules.audio_size({"bitrate": rate}, duration), text)
         self.assertEqual(rules.audio_size({}, 7200), "")
@@ -42,7 +42,7 @@ class Bitrate(unittest.TestCase):
                      {**track, "type": "subtitle", "n": 1, "codec": "subrip", "channels": 0, "bitrate": 0, "lines": 1204}]}
         d = EditDialog(None, media, [], True)
         self.assertEqual([d.table.item(r, 3).text() for r in range(4)], [
-            "truehd · 8 canaux · 4000 kb/s · ≈ 3,4 Go", "eac3 · 6 canaux · 640 kb/s · ≈ 549 Mo", "aac · 2 canaux",
+            "truehd · 8 canaux · 4000 kb/s · ≈ 3,35 Go", "eac3 · 6 canaux · 640 kb/s · ≈ 549 Mo", "aac · 2 canaux",
             "subrip · 1204 lignes"])
         d.show()
         for width in (1500, 900):
