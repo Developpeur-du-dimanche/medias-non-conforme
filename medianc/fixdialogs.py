@@ -1,10 +1,10 @@
 """Fenêtres de correction : un fichier (édition libre) ou plusieurs (actions + aperçu)."""
 import os
 
-from PySide6.QtCore import Qt, QThread, QTimer, Signal
+from PySide6.QtCore import QEvent, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
-    QAbstractItemView, QCheckBox, QDialog, QDialogButtonBox, QFileDialog, QGridLayout, QHBoxLayout, QHeaderView, QLabel,
+    QAbstractItemView, QCheckBox, QDialog, QDialogButtonBox, QFileDialog, QGridLayout, QHBoxLayout, QLabel,
     QLineEdit, QListWidget, QListWidgetItem, QMessageBox, QPushButton, QScrollArea, QTableWidget, QTableWidgetItem,
     QVBoxLayout, QWidget)
 
@@ -13,11 +13,12 @@ from .audioplayer import listen
 from .langedit import LangDelegate, setup_lang_edit
 from .probe import FLAGS, find_tool, read_lines
 from .ruledialog import FixRulesDialog
-from .rules import KIND_LABEL, lines_text, tracks
+from .rules import KIND_LABEL, audio_size, audio_text, lines_text, tracks
 from .subtitles import EXTERNAL_EXTS, detect_charset, guess_from_name
 from .subviewer import show_subtitles
 
 PREVIEW_MAX = 1000
+TITLE_WIDTH = 180   # largeur minimale de la colonne des titres
 MESSAGE_LINES = 6  # hauteur du récapitulatif d'un fichier, au-delà il défile
 NO_MKVTOOLNIX = "MKVToolNix est introuvable : seul le renommage est possible."
 
@@ -196,7 +197,7 @@ class EditDialog(_FixDialog):
     def __init__(self, parent, media, issues, mkv_ok, fix_rules=()):
         super().__init__(parent)
         self.setWindowTitle("Corriger un fichier")
-        self.resize(1320, 620)
+        self.resize(min(1500, self.screen().availableGeometry().width() - 40), 620)
         self.manual = {}    # (ligne, colonne) -> valeur saisie à la main, prioritaire sur les règles
         self.media = media
         try:
@@ -220,7 +221,7 @@ class EditDialog(_FixDialog):
         self.convert.toggled.connect(self._convert_toggled)
         lay.addWidget(self.convert)
 
-        heads = ["Supprimer", "Type", "N°", "Codec", "Langue", "Titre"] + [FLAGS[f].capitalize() for f in self.FLAG_COLS]
+        heads = ["Supprimer", "Type", "N°", "Codec et détails", "Langue", "Titre"] + [FLAGS[f].capitalize() for f in self.FLAG_COLS]
         self.tracks = [t for t in media["tracks"] if t["type"] != "video"]
         self.table = QTableWidget(0, len(heads), alternatingRowColors=True, showGrid=False)
         self.table.setHorizontalHeaderLabels(heads)
@@ -231,7 +232,7 @@ class EditDialog(_FixDialog):
             self._add_row(t)
         self.table.resizeColumnsToContents()
         self.table.setColumnWidth(4, 90)
-        self.table.horizontalHeader().setSectionResizeMode(5, QHeaderView.Stretch)
+        self.table.viewport().installEventFilter(self)      # le titre prend la place restante
         self.table.setEnabled(self.editable)
         middle = QHBoxLayout()
         middle.addWidget(self.table, 1)
@@ -285,9 +286,10 @@ class EditDialog(_FixDialog):
         subs = [(r, t) for r, t in enumerate(self.tracks) if t["type"] == "subtitle" and "file" not in t]
         self.table.blockSignals(True)
         for r, t in subs:
-            self.table.item(r, 3).setText(" · ".join(x for x in (t["codec"], lines_text(t)) if x))
+            self.table.item(r, 3).setText(self._details(t))
         self.table.blockSignals(False)
         self.table.resizeColumnToContents(3)
+        self._fit_title()
         self.count_btn.setVisible(any(t.get("lines") is None for _, t in subs))
         self.count_btn.setText("Arrêter le comptage" if self.reader and self.reader.count else "Compter les lignes")
         self.count_btn.setEnabled(not self.reader or self.reader.count)
@@ -364,12 +366,27 @@ class EditDialog(_FixDialog):
             return
         show_subtitles(self, self.media, t["n"])
 
+    def eventFilter(self, obj, event):
+        if event.type() == QEvent.Resize and obj is self.table.viewport():
+            self._fit_title()
+        return super().eventFilter(obj, event)
+
+    def _fit_title(self):
+        """Comme une colonne étirée, mais jamais trop étroite pour être lue : le tableau défile alors."""
+        others = sum(self.table.columnWidth(c) for c in range(self.table.columnCount()) if c != 5)
+        self.table.setColumnWidth(5, max(TITLE_WIDTH, self.table.viewport().width() - others))
+
+    def _details(self, t):
+        """« eac3 · 6 canaux · 640 kb/s · ≈ 540 Mo » ou « subrip · 1204 lignes »."""
+        more = (audio_text(t), audio_size(t, self.media["duration"])) if t["type"] == "audio" else (lines_text(t),)
+        return " · ".join(x for x in (t["codec"], *more) if x)
+
     def _add_row(self, t):
         self.table.blockSignals(True)  # la ligne doit être complète avant de recalculer l'aperçu
         r = self.table.rowCount()
         self.table.insertRow(r)
         self._check(r, 0, False)
-        for c, v in ((1, KIND_LABEL[t["type"]]), (2, t["n"]), (3, t["codec"])):
+        for c, v in ((1, KIND_LABEL[t["type"]]), (2, t["n"]), (3, self._details(t))):
             item = QTableWidgetItem(str(v))
             item.setFlags(Qt.ItemIsEnabled)
             if "file" in t:
@@ -404,6 +421,7 @@ class EditDialog(_FixDialog):
             self._add_row(track)
             self.table.setCurrentCell(self.table.rowCount() - 1, 4)
         self.table.resizeColumnToContents(2)
+        self._fit_title()
         self.subs_btn.setEnabled(any(t["type"] == "subtitle" for t in self.tracks))
         self.update_preview()
         if errors:

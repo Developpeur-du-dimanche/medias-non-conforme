@@ -114,7 +114,8 @@ se fait à l'enregistrement puis après chaque scan ; elle ne fait que lire.
 
 Sélectionner un ou plusieurs fichiers puis **Corriger…**. Rien n'est écrit avant validation de l'aperçu.
 
-- Un fichier : nom, langue, titre et flags de chaque piste, suppression de pistes.
+- Un fichier : nom, langue, titre et flags de chaque piste, suppression de pistes. À côté du codec : canaux, débit et
+  taille approximative des audios, nombre de lignes des sous-titres.
 - **Ajouter un sous-titre…** (un seul fichier) : intègre des SRT, ASS, SSA, VTT ou SUP externes au MKV.
   Langue et flags sont déduits du nom (`Film.fr.forced.srt`), l'encodage est détecté, le fichier source est conservé.
 - Plusieurs fichiers : nettoyage du nom, langue des pistes sans langue, VFF/VFQ, flags, piste par défaut.

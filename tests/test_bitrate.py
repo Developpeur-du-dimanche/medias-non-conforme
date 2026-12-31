@@ -1,10 +1,12 @@
 """Débit et canaux des pistes audio."""
+import os
 import subprocess
 import unittest
 from pathlib import Path
 
 from test_app import TMP
 from medianc import rules
+from medianc.fixdialogs import EditDialog
 from medianc.probe import _bitrate, find_tool, probe
 from medianc.ui import MainWindow, make_app
 
@@ -22,6 +24,34 @@ class Bitrate(unittest.TestCase):
         self.assertEqual(rules.audio_text({**t, "bitrate": 0}), "6 canaux")
         del t["bitrate"]                                       # lu avant l'ajout du débit
         self.assertEqual(rules.audio_text(t), "6 canaux")
+
+    def test_size(self):
+        for rate, duration, text in ((640000, 7200, "≈ 549 Mo"), (4000000, 7200, "≈ 3,4 Go"), (64000, 1, "≈ 1 Mo"),
+                                     (0, 7200, ""), (640000, 0, "")):
+            self.assertEqual(rules.audio_size({"bitrate": rate}, duration), text)
+        self.assertEqual(rules.audio_size({}, 7200), "")
+
+    def test_edit_dialog(self):
+        make_app()
+        track = {"lang": "fr", "title": "", "flags": [], "width": 0, "height": 0}
+        media = {"path": "absent.mkv", "name": "absent.mkv", "folder": "", "ext": ".mkv", "size": 1, "duration": 7200,
+                 "container": "matroska,webm", "error": "", "tracks": [
+                     {**track, "type": "audio", "n": 1, "codec": "truehd", "channels": 8, "bitrate": 4000000},
+                     {**track, "type": "audio", "n": 2, "codec": "eac3", "channels": 6, "bitrate": 640000, "title": "VFF"},
+                     {**track, "type": "audio", "n": 3, "codec": "aac", "channels": 2, "bitrate": 0},
+                     {**track, "type": "subtitle", "n": 1, "codec": "subrip", "channels": 0, "bitrate": 0, "lines": 1204}]}
+        d = EditDialog(None, media, [], True)
+        self.assertEqual([d.table.item(r, 3).text() for r in range(4)], [
+            "truehd · 8 canaux · 4000 kb/s · ≈ 3,4 Go", "eac3 · 6 canaux · 640 kb/s · ≈ 549 Mo", "aac · 2 canaux",
+            "subrip · 1204 lignes"])
+        d.show()
+        for width in (1500, 900):
+            d.resize(width, 620)
+            make_app().processEvents()
+            self.assertGreaterEqual(d.table.columnWidth(5), 180)    # le titre reste lisible
+            if os.environ.get("SHOT_DETAILS"):
+                d.grab().save(f"{os.environ['SHOT_DETAILS']}-{width}.png")
+        d.close()
 
     def test_panel(self):
         make_app()

@@ -30,6 +30,14 @@ def audio_text(t):
     return f"{text} · {rate} kb/s" if rate else text
 
 
+def audio_size(t, duration):
+    """« ≈ 540 Mo » d'après le débit et la durée du fichier, ou '' si l'un des deux est inconnu."""
+    size = t.get("bitrate", 0) * duration / 8 / 1048576
+    if not size:
+        return ""
+    return f"≈ {size / 1024:.1f} Go".replace(".", ",") if size >= 1024 else f"≈ {max(1, round(size))} Mo"
+
+
 def lines_text(t):
     """« 1204 lignes », ou '' si le nombre est inconnu."""
     n = t.get("lines")   # absent des fichiers lus avant son ajout
