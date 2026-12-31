@@ -27,7 +27,10 @@ git push origin v1.0.0
 - Un nouveau scan ne lit que les fichiers nouveaux ou modifiés (taille ou date) et retire ceux qui ont disparu.
   « Tout relire » force la lecture complète.
 - Changer un critère recalcule les résultats immédiatement, sans scan.
-- La liste indique la taille et la date de modification de chaque fichier ; cliquer sur un en-tête trie la liste.
+- La liste indique la taille et la date de modification de chaque fichier ; cliquer sur un en-tête trie la liste
+  (nombre de problèmes, taille et date : du plus grand au plus petit au premier clic).
+- Le filtre **Toutes les dates** ne garde que les fichiers modifiés depuis 24 h, 7, 30 ou 90 jours, d'après la date du
+  fichier. « Non conformes nouveaux ou modifiés » se limite, lui, à ce que le dernier scan a trouvé de changé.
 - Les filtres (affichage, critère, tags, recherche) et le tri sont conservés d'une ouverture à l'autre.
 - Le filtre **Toutes les vidéos** ne garde que les vidéos entrelacées, progressives ou de balayage inconnu. Un fichier à
   plusieurs vidéos apparaît dès que l'une d'elles correspond. Le critère « Vidéo entrelacée » (désactivé au départ) les

@@ -90,7 +90,7 @@ def load_config(path):
         config["filters"] = {
             "view": str(filters.get("view", "")), "rule": str(filters.get("rule") or ""),
             "search": str(filters.get("search", "")),
-            "scan": str(filters.get("scan") or ""),
+            "scan": str(filters.get("scan") or ""), "days": int(filters.get("days") or 0),
             "tags": {str(t): s for t, s in filters.get("tags", {}).items() if s in (IN, OUT)},
             "sort": int(filters.get("sort", 0)), "descending": bool(filters.get("descending", False))}
         config["arr"] = [{k: str(i[k]) for k in ("id", "name", "url", "key")} for i in saved.get("arr", [])]
@@ -153,6 +153,8 @@ class ResultModel(QAbstractTableModel):
     def headerData(self, section, orientation, role=Qt.DisplayRole):
         if role == Qt.DisplayRole and orientation == Qt.Horizontal:
             return self.HEADERS[section]
+        if role == Qt.InitialSortOrderRole and section in (2, self.SIZE, self.DATE):
+            return Qt.DescendingOrder.value     # premier clic : le plus de problèmes, le plus gros, le plus récent
 
     def data(self, index, role=Qt.DisplayRole):
         media, issues = self.rows[index.row()]
@@ -389,8 +391,13 @@ class MainWindow(QMainWindow):
                           ("Balayage inconnu", "unknown")):
             self.scan_filter.addItem(text, key)
         self.scan_filter.currentIndexChanged.connect(self.refresh)
-        self.scan_filter.activated.connect(self.scan_chosen)
-        filters.addWidget(self.scan_filter)
+        self.scan_filter.activated.connect(lambda: self.show_all_files(self.scan_filter))
+        self.date_filter = QComboBox(toolTip="Date de modification du fichier (téléchargement, remplacement ou correction)")
+        for text, days in (("Toutes les dates", 0), ("Modifiés depuis 24 h", 1), ("Modifiés depuis 7 jours", 7),
+                           ("Modifiés depuis 30 jours", 30), ("Modifiés depuis 90 jours", 90)):
+            self.date_filter.addItem(text, days)
+        self.date_filter.currentIndexChanged.connect(self.refresh)
+        self.date_filter.activated.connect(lambda: self.show_all_files(self.date_filter))
         self.tag_filter = TagFilter()
         self.tag_filter.changed.connect(self.refresh)
         filters.addWidget(self.tag_filter)
@@ -404,6 +411,8 @@ class MainWindow(QMainWindow):
         self.tags_btn.clicked.connect(lambda: self.edit_tags(len(self.selected_medias()) > 1))
         search_row = QHBoxLayout()
         search_row.addWidget(self.search, 1)
+        search_row.addWidget(self.scan_filter)
+        search_row.addWidget(self.date_filter)
         search_row.addWidget(self.tags_btn)
         self.rename_btn = QPushButton("Renommer via Radarr…", toolTip="Faire renommer les fichiers sélectionnés par "
                                       "Radarr/Sonarr, selon son format de nommage")
@@ -492,9 +501,10 @@ class MainWindow(QMainWindow):
         for w in (self.view_filter, self.rule_filter, self.search):
             w.blockSignals(True)
         self.view_filter.setCurrentIndex(max(0, self.view_filter.findData(saved["view"])))
-        self.scan_filter.blockSignals(True)
-        self.scan_filter.setCurrentIndex(max(0, self.scan_filter.findData(saved["scan"])))
-        self.scan_filter.blockSignals(False)
+        for box, value in ((self.scan_filter, saved["scan"]), (self.date_filter, saved["days"])):
+            box.blockSignals(True)
+            box.setCurrentIndex(max(0, box.findData(value)))
+            box.blockSignals(False)
         if saved["rule"]:
             self.rule_filter.addItem("", saved["rule"])     # libellé posé par reevaluate()
         self.search.setText(saved["search"])
@@ -507,7 +517,7 @@ class MainWindow(QMainWindow):
     def _filters(self):
         header = self.table.horizontalHeader()
         return {"view": self.view_filter.currentData(), "rule": self.rule_filter.currentData() or "",
-                "scan": self.scan_filter.currentData(), "search": self.search.text(), "tags": dict(self.tag_filter.state),
+                "scan": self.scan_filter.currentData(), "days": self.date_filter.currentData(), "search": self.search.text(), "tags": dict(self.tag_filter.state),
                 "sort": header.sortIndicatorSection(), "descending": header.sortIndicatorOrder() == Qt.DescendingOrder}
 
     # --- Critères ---
@@ -577,15 +587,17 @@ class MainWindow(QMainWindow):
         self.refresh()
 
     # --- Résultats ---
-    def scan_chosen(self):
+    def show_all_files(self, box):
         """On cherche parmi tous les fichiers, pas seulement les non conformes ; l'affichage reste modifiable ensuite."""
-        if self.scan_filter.currentData() and self.view_filter.currentData() == "bad":
+        if box.currentData() and self.view_filter.currentData() == "bad":
             self.view_filter.setCurrentIndex(self.view_filter.findData("all"))
 
     def refresh(self):
         selected = self._media_at(self.table.currentIndex())
         view, rid = self.view_filter.currentData(), self.rule_filter.currentData()
         needle, scan = rules.fold(self.search.text().strip()), self.scan_filter.currentData()
+        days = self.date_filter.currentData()
+        since = time.time_ns() - days * 86400 * 10 ** 9 if days else 0
         rows = []
         for path, m in self.medias.items():
             issues = (self.hidden if view == "ignored" else self.issues).get(path, [])
@@ -594,6 +606,8 @@ class MainWindow(QMainWindow):
             if not issues and (view != "all" or rid):
                 continue
             if view == "recent" and not m.get("status"):
+                continue
+            if days and m.get("mtime", 0) < since:
                 continue
             if scan and not rules.has_scan(m, scan):
                 continue

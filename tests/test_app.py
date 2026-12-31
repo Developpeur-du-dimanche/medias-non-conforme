@@ -13,7 +13,8 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 TMP = tempfile.TemporaryDirectory()
 os.environ["MEDIANC_DATA"] = os.path.join(TMP.name, "data")
 
-from PySide6.QtCore import Qt, QUrl  # noqa: E402
+from PySide6.QtCore import QPoint, Qt, QUrl  # noqa: E402
+from PySide6.QtTest import QTest  # noqa: E402
 from PySide6.QtWidgets import QMenu  # noqa: E402
 from medianc import report, rules  # noqa: E402
 from medianc.fixdialogs import EditDialog  # noqa: E402
@@ -159,6 +160,46 @@ class EndToEnd(unittest.TestCase):
             self.app.processEvents()
             w.grab().save(os.environ["SHOT_LIST"])
         w.close()
+
+    def test_5c_recent(self):
+        w = MainWindow()
+        base = next(iter(w.medias.values()))
+        ages = {"heure": 1 / 24, "trois": 3, "vingt": 20, "vieux": 400}
+        w.medias = {n: {**base, "path": n, "name": n, "mtime": time.time_ns() - int(d * 86400) * 10 ** 9}
+                    for n, d in ages.items()}
+        w.medias["inconnu"] = {k: v for k, v in {**base, "path": "inconnu", "name": "inconnu"}.items() if k != "mtime"}
+        w.view_filter.setCurrentIndex(w.view_filter.findData("bad"))
+        w.reevaluate()
+
+        def since(days):
+            w.date_filter.setCurrentIndex(w.date_filter.findData(days))
+            w.date_filter.activated.emit(w.date_filter.currentIndex())
+            return {m["name"] for m, _ in w.model.rows}
+        self.assertEqual(since(1), {"heure"})
+        self.assertEqual(w.view_filter.currentData(), "all")
+        self.assertEqual(since(30), {"heure", "trois", "vingt"})
+        self.assertEqual(since(0), set(w.medias))
+        self.assertEqual(since(7), {"heure", "trois"})
+        for i, n in enumerate(ages):                                # tri par nombre de problèmes
+            w.issues[n] = [("x", "x", "x")] * (i * 6)
+        since(0)
+        w.show()
+        self.app.processEvents()
+        header = w.table.horizontalHeader()
+        click = lambda c: QTest.mouseClick(header.viewport(), Qt.LeftButton, pos=QPoint(
+            header.sectionViewportPosition(c) + 20, header.height() // 2))
+        counts = lambda: [w.proxy.index(r, 2).data() for r in range(w.proxy.rowCount())]
+        click(2)
+        self.assertEqual(counts(), sorted(counts(), reverse=True))
+        self.assertEqual(counts()[0], 18)
+        click(2)
+        self.assertEqual(counts(), sorted(counts()))
+        since(7)
+        w.close()
+        again = MainWindow()                                        # conservé à la fermeture
+        self.assertEqual(again.date_filter.currentData(), 7)
+        again.date_filter.setCurrentIndex(0)
+        again.save_config()
 
     def test_6_ignore(self):
         w, dup = self.win, str(self.root / "sub/dup.mkv")
