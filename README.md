@@ -31,7 +31,8 @@ git push origin v1.0.0
   (nombre de problèmes, taille et date : du plus grand au plus petit au premier clic).
 - Le filtre **Toutes les dates** ne garde que les fichiers modifiés depuis 24 h, 7, 30 ou 90 jours, d'après la date du
   fichier. « Non conformes nouveaux ou modifiés » se limite, lui, à ce que le dernier scan a trouvé de changé.
-- Les filtres (affichage, critère, tags, recherche) et le tri sont conservés d'une ouverture à l'autre.
+- Le filtre **Aucun script** applique un script Python (voir plus bas).
+- Les filtres (affichage, critère, tags, recherche, script) et le tri sont conservés d'une ouverture à l'autre.
 - Le filtre **Toutes les vidéos** ne garde que les vidéos entrelacées, progressives ou de balayage inconnu. Un fichier à
   plusieurs vidéos apparaît dès que l'une d'elles correspond. Le critère « Vidéo entrelacée » (désactivé au départ) les
   signale comme problème, et « Balayage » est disponible dans les critères personnalisés sur une piste vidéo.
@@ -50,6 +51,27 @@ La liste en haut à gauche passe d'un dossier déjà scanné à un autre, sans r
 - Entrée dans le champ du dossier affiche ce qui est connu, et ne lance un scan que si rien ne l'est.
 - Un fichier déjà lu sous un autre chemin (même nom, taille et date) n'est pas relu : on peut déplacer un dossier ou
   changer de lecteur réseau.
+
+### Filtrer avec un script Python
+
+Liste **Aucun script** → **Gérer les scripts…**. Le script définit `garder(media)`, appelée pour chaque fichier : `True`
+l'affiche, `False` le masque. L'aide à droite de l'éditeur liste les informations disponibles.
+
+```python
+def garder(media):      # au moins deux audios français, dont un en 7.1
+    fr = [p for p in media["tracks"] if p["type"] == "audio" and p["lang"].startswith("fr")]
+    return len(fr) > 1 and any(p["channels"] >= 8 for p in fr)
+```
+
+- **Tester** donne le nombre de fichiers gardés, les erreurs et ce qu'affiche `print()`, sans rien changer à la liste.
+- Le script s'ajoute aux autres filtres, et est relancé seul quand les fichiers ou les critères changent.
+- `medias` contient tous les fichiers affichables, pour les comparer entre eux (doublons, par exemple).
+- Il travaille sur une copie des informations du dernier scan : modifier `media` ne modifie pas le fichier.
+- Un fichier sur lequel le script échoue est masqué et compté en bas de la fenêtre.
+- Il s'exécute dans un processus séparé, arrêté au bout de 60 secondes, mais avec les droits de l'utilisateur : ne coller
+  que du code que l'on comprend.
+- Dans l'exécutable, seuls les modules courants de Python sont disponibles (`re`, `datetime`, `collections`,
+  `statistics`…), pas ceux installés avec pip.
 
 ## Ignorer un problème
 
@@ -105,7 +127,7 @@ se fait à l'enregistrement puis après chaque scan ; elle ne fait que lire.
 - **Modifier les tags…** ajoute, retire ou crée des tags dans Radarr/Sonarr, sur tous les fichiers affichés (donc
   filtrés par critère, tag ou recherche) ou sur la sélection. Case cochée : tag partout ; décochée : nulle part ;
   grisée : inchangé. Seuls les tags sont touchés. Un tag de série vaut pour toute la série. Renommer ou supprimer un tag se fait dans Radarr/Sonarr.
-- **Renommer via Radarr…** (bouton ou clic droit) fait renommer les fichiers sélectionnés par Radarr/Sonarr, selon son
+- **Renommer…** (bouton, ou **Renommer via Radarr/Sonarr…** au clic droit) fait renommer les fichiers sélectionnés par Radarr/Sonarr, selon son
   format de nommage, après un aperçu. Radarr calcule les custom formats à partir de ce qu'il sait du fichier, pas
   toujours de la release d'origine : la dernière colonne indique ceux que le nom perdrait, et ces fichiers ne sont pas
   cochés d'office. Le renommage doit être activé dans Radarr/Sonarr, et le fichier connu sous son nom actuel.

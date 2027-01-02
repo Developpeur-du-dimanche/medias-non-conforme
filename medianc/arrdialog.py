@@ -61,7 +61,7 @@ class ArrDialog(QDialog):
         page = QWidget()
         pl = QVBoxLayout(page)
         help_text = QLabel("Clé API : dans Radarr ou Sonarr, Settings → General → Security. "
-                           "La synchronisation ne fait que lire ; seuls « Modifier les tags… » et « Renommer via Radarr… » "
+                           "La synchronisation ne fait que lire ; seuls « Modifier les tags… » et « Renommer… » "
                            "y changent quelque chose.",
                            objectName="dim", wordWrap=True)
         pl.addWidget(help_text)

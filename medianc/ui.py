@@ -27,6 +27,7 @@ from .librarydialog import LibrariesDialog, date_text, find, new_library, scopes
 from .probe import find_tool
 from .renamedialog import RenameDialog, RenameThread
 from .ruledialog import ConditionRow, CustomRuleDialog, FixRulesDialog
+from .scriptfilter import ScriptRun, ScriptsDialog, summary, view
 from .scanner import ScanThread
 from .subviewer import show_subtitles
 from .tagdialog import TagDialog, TagThread
@@ -73,7 +74,7 @@ def data_dir():
 
 def load_config(path):
     config = {"root": "", "recursive": True, "network_copy": True, "arr": [], "filters": {},
-              "libraries": [], "all": False,
+              "libraries": [], "all": False, "scripts": [],
               "fix_rules": fixrules.examples(), "batch": {}, "rules": rules.default_config()}
     try:
         saved = json.loads(path.read_text("utf-8"))
@@ -91,8 +92,10 @@ def load_config(path):
             "view": str(filters.get("view", "")), "rule": str(filters.get("rule") or ""),
             "search": str(filters.get("search", "")),
             "scan": str(filters.get("scan") or ""), "days": int(filters.get("days") or 0),
+            "script": str(filters.get("script") or ""),
             "tags": {str(t): s for t, s in filters.get("tags", {}).items() if s in (IN, OUT)},
             "sort": int(filters.get("sort", 0)), "descending": bool(filters.get("descending", False))}
+        config["scripts"] = [{k: str(s[k]) for k in ("id", "name", "code")} for s in saved.get("scripts", [])]
         config["arr"] = [{k: str(i[k]) for k in ("id", "name", "url", "key")} for i in saved.get("arr", [])]
         for rid, c in config["rules"]["builtin"].items():
             old = saved["rules"]["builtin"].get(rid)
@@ -280,6 +283,9 @@ class MainWindow(QMainWindow):
         self.loaded_scope = None
         self.active, self.thread, self.last_scan = [], None, None
         self.fix_queue, self.fix_total = [], None   # corrections en attente ; bilan depuis le début de la file
+        # Filtre par script : exécution en cours, fichiers gardés, bilan ; dirty : les fichiers ont changé depuis
+        self.script_id, self.script_run, self.script_kept, self.script_result = "", None, set(), None
+        self.script_dirty, self.script_time = True, 0
         self._build()
         self._restore_filters()
         self.eval_timer = QTimer(self, singleShot=True, interval=300)
@@ -398,6 +404,9 @@ class MainWindow(QMainWindow):
             self.date_filter.addItem(text, days)
         self.date_filter.currentIndexChanged.connect(self.refresh)
         self.date_filter.activated.connect(lambda: self.show_all_files(self.date_filter))
+        self.script_filter = QComboBox(sizeAdjustPolicy=QComboBox.AdjustToMinimumContentsLengthWithIcon,
+                                       minimumContentsLength=10, toolTip="Filtrer les fichiers avec un script Python")
+        self.script_filter.activated.connect(self.script_chosen)
         self.tag_filter = TagFilter()
         self.tag_filter.changed.connect(self.refresh)
         filters.addWidget(self.tag_filter)
@@ -413,8 +422,9 @@ class MainWindow(QMainWindow):
         search_row.addWidget(self.search, 1)
         search_row.addWidget(self.scan_filter)
         search_row.addWidget(self.date_filter)
+        search_row.addWidget(self.script_filter)
         search_row.addWidget(self.tags_btn)
-        self.rename_btn = QPushButton("Renommer via Radarr…", toolTip="Faire renommer les fichiers sélectionnés par "
+        self.rename_btn = QPushButton("Renommer…", toolTip="Faire renommer les fichiers sélectionnés par "
                                       "Radarr/Sonarr, selon son format de nommage")
         self.rename_btn.clicked.connect(self.rename_selection)
         search_row.addWidget(self.rename_btn)
@@ -496,6 +506,7 @@ class MainWindow(QMainWindow):
     def _restore_filters(self):
         """Filtres de la dernière fermeture ; reevaluate() écarte ensuite un critère ou un tag disparu."""
         saved = self.config["filters"]
+        self.set_script(saved.get("script", ""))
         if not saved:
             return
         for w in (self.view_filter, self.rule_filter, self.search):
@@ -517,7 +528,8 @@ class MainWindow(QMainWindow):
     def _filters(self):
         header = self.table.horizontalHeader()
         return {"view": self.view_filter.currentData(), "rule": self.rule_filter.currentData() or "",
-                "scan": self.scan_filter.currentData(), "days": self.date_filter.currentData(), "search": self.search.text(), "tags": dict(self.tag_filter.state),
+                "scan": self.scan_filter.currentData(), "days": self.date_filter.currentData(),
+                "script": self.script_id, "search": self.search.text(), "tags": dict(self.tag_filter.state),
                 "sort": header.sortIndicatorSection(), "descending": header.sortIndicatorOrder() == Qt.DescendingOrder}
 
     # --- Critères ---
@@ -566,12 +578,12 @@ class MainWindow(QMainWindow):
         self.eval_timer.start()
 
     def evaluate(self, media):
-        path = media["path"]
+        path, self.script_dirty = media["path"], True
         self.issues[path], self.hidden[path] = self.ignored.split(path, rules.evaluate(media, self.active))
 
     def reevaluate(self):
         self.active = rules.active_rules(self.config["rules"])
-        self.issues, self.hidden = {}, {}
+        self.issues, self.hidden, self.script_dirty = {}, {}, True
         for m in self.medias.values():
             self.evaluate(m)
         keep = self.rule_filter.currentData()
@@ -592,7 +604,65 @@ class MainWindow(QMainWindow):
         if box.currentData() and self.view_filter.currentData() == "bad":
             self.view_filter.setCurrentIndex(self.view_filter.findData("all"))
 
+    def set_script(self, sid):
+        """Choisit le script qui filtre la liste ("" : aucun) et reconstruit la liste des scripts."""
+        if self.script_run:
+            self.script_run.stop()
+            self.script_run = None
+        box, scripts = self.script_filter, self.config["scripts"]
+        box.clear()
+        box.addItem("Aucun script", "")
+        for s in scripts:
+            box.addItem(s["name"], s["id"])
+        box.insertSeparator(box.count())
+        box.addItem("Gérer les scripts…", MANAGE)
+        self.script_id = sid if any(s["id"] == sid for s in scripts) else ""
+        box.setCurrentIndex(box.findData(self.script_id))
+        self.script_kept, self.script_result, self.script_dirty, self.script_time = set(), None, True, 0
+
+    def script_chosen(self, index):
+        key = self.script_filter.itemData(index)
+        if key == MANAGE:
+            self.script_filter.setCurrentIndex(self.script_filter.findData(self.script_id))
+            self.manage_scripts()
+            return
+        self.set_script(key)
+        self.show_all_files(self.script_filter)
+        self.refresh()
+
+    def manage_scripts(self):
+        d = ScriptsDialog(self, self.config["scripts"], self.script_id, self.script_views)
+        if d.exec():
+            old = self.script_id
+            self.config["scripts"] = d.scripts
+            self.set_script(d.chosen)
+            if self.script_id != old:
+                self.show_all_files(self.script_filter)
+            self.save_config()
+            self.refresh()
+        d.deleteLater()
+
+    def script_views(self):
+        return [view(m, self.issues.get(p, [])) for p, m in self.medias.items()]
+
+    def start_script(self):
+        """Relance le script si des fichiers ont changé ; la liste garde le résultat précédent en attendant."""
+        if not self.script_id or not self.script_dirty or self.script_run or not self.medias:
+            return
+        if self.thread and time.monotonic() - self.script_time < 5:
+            return      # pendant un scan, les fichiers changent sans arrêt
+        code = next(s["code"] for s in self.config["scripts"] if s["id"] == self.script_id)
+        self.script_dirty = False
+        self.script_run = ScriptRun(self, code, self.script_views())
+        self.script_run.done.connect(self.on_script_done)
+
+    def on_script_done(self, result):
+        self.script_run, self.script_time = None, time.monotonic()
+        self.script_kept, self.script_result = result["kept"], result
+        self.refresh()
+
     def refresh(self):
+        self.start_script()
         selected = self._media_at(self.table.currentIndex())
         view, rid = self.view_filter.currentData(), self.rule_filter.currentData()
         needle, scan = rules.fold(self.search.text().strip()), self.scan_filter.currentData()
@@ -606,6 +676,8 @@ class MainWindow(QMainWindow):
             if not issues and (view != "all" or rid):
                 continue
             if view == "recent" and not m.get("status"):
+                continue
+            if self.script_id and path not in self.script_kept:
                 continue
             if days and m.get("mtime", 0) < since:
                 continue
@@ -635,6 +707,7 @@ class MainWindow(QMainWindow):
     def update_status(self, prefix=""):
         if self.thread:
             return
+        self.status.setToolTip("")
         if not self.medias:
             self.status.setText("Aucun fichier connu ici : lancez un scan." if self.loaded_scope and self.loaded_scope[0]
                                 else "Choisissez un dossier puis lancez un scan.")
@@ -644,6 +717,13 @@ class MainWindow(QMainWindow):
         ignored = sum(1 for i in self.hidden.values() if i)
         if ignored:
             text += f" · {ignored} avec problèmes ignorés"
+        result = self.script_result
+        if self.script_run:
+            text += "   |   Script en cours…"
+        elif self.script_id and result and (result["fatal"] or result["errors"]):
+            note = "Script : " + summary(result, len(self.medias))
+            self.status.setToolTip(note)
+            text = (note if len(note) <= 110 else note[:109] + "…") + "   |   " + text
         if self.last_scan:
             s = self.last_scan
             text += (f"   |   Dernier scan : {s['new']} nouveau(x), {s['modified']} modifié(s), "
@@ -1351,6 +1431,9 @@ class MainWindow(QMainWindow):
             event.ignore()
             return
         self.unqueue(list(self.fix_queue))
+        if self.script_run:
+            self.script_run.stop()
+            self.script_run = None
         if self.thread:
             self.thread.requestInterruption()
             self.thread.wait()
